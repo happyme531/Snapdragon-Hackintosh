@@ -433,8 +433,9 @@ private:
     x1e_typec_dp::ExternalIdentity fExternalId{};   // from the sink's EDID; empty mfg = the original CYS panel
     void setExternalPanel(const x1e_typec_dp::Dp0State &link);
     x1e_typec_dp::ExternalTimings fExternalTimings{};
+    uint32_t fExternalPclkKhz = 0;
     bool fExternalFast;
-    IOReturn switchExternalRate(uint32_t hz);
+    IOReturn switchExternalMode(const x1e_typec_dp::VideoMode &target);
     void setExternalTiming(const x1e_typec_dp::VideoMode &mode);
     bool createExternalHead(IOService *provider);
     bool startExternalHead(IOService *provider);
@@ -446,7 +447,7 @@ private:
     // without jumping to an unsupported higher rate stored in old WindowServer preferences.
     uint32_t fRefreshHz;
     uint32_t fHostMaxHz;
-    static constexpr unsigned kMaxTimings = 6;
+    static constexpr unsigned kMaxTimings = 12;
     uint32_t fTimingCount;
     uint32_t fTimingHz[kMaxTimings];
     // Yoga Slim 7x 14.5-inch OLED 面板真实物理尺寸 (302 x 189 mm)
@@ -2781,8 +2782,8 @@ static void x1eAudioRecvCb(void *, QcomGlinkChannel *, const uint8_t *data, uint
 }
 bool x1eAudioGlinkIsUp()
 {
-    return (x1e_adsp_pas::gPas.stage >= 12) && gX1EBattRunning && gX1EAudioUp &&
-           (gX1EAudioChan != nullptr);
+    return (__atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) >= 12) &&
+           gX1EBattRunning && gX1EAudioUp && (gX1EAudioChan != nullptr);
 }
 bool x1eAudioGlinkSend(const uint8_t *data, uint32_t len)
 {
@@ -4501,13 +4502,13 @@ SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTL
 static int x1eDp0EdidSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
     (void)oidp; (void)arg1; (void)arg2;
-    char out[520];
+    char out[1040];
     x1e_typec_dp::getEdidHex(out, sizeof(out));
     return SYSCTL_OUT(req, out, strlen(out) + 1u);
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_edid, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             nullptr, 0, x1eDp0EdidSysctl, "A",
-            "X1E 5.43: Port 0 raw EDID (hex, block 0 + 1) captured by ctrl=3");
+            "X1E 5.43: Port 0 raw EDID (hex, blocks 0..3) captured by ctrl=3");
 
 static int x1eDp0DpuDumpSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
@@ -4708,7 +4709,7 @@ static int x1eDp0PortSysctl(struct sysctl_oid *, void *, int, struct sysctl_req 
     return SYSCTL_OUT(req, &value, sizeof(value));
 }
 SYSCTL_OID_MANUAL(_debug, OID_AUTO, x1e_dp0_port, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-            nullptr, 0, x1eDp0PortSysctl, "I", "Four-lane DP request (1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect)");
+            nullptr, 0, x1eDp0PortSysctl, "I", "DP Alt Mode request (Pin C/E 4-lane or Pin D/F 2-lane; 1/2 DP0, 3/4 DP1, 5/6 DP2, bit 8 streaming, bit 9 needs reconnect)");
 
 static int x1eDp0ChangesSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
@@ -4992,6 +4993,17 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     if (X1EPlatformShared *shared = x1ePlatformSharedInit()) {
         __atomic_store_n(&shared->ecHaltResetFn, x1eEcHaltResetNoLock, __ATOMIC_RELEASE);
     }
+    if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
+    {
+        uint32_t typecPan = 0;
+        PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
+        if (typecPan > 3u) typecPan = 2u;
+        if (gX1EBattLock) IOLockLock(gX1EBattLock);
+        gX1EUcsiDeferred = (typecPan == 3u) &&
+                           (__atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) < 12);
+        __atomic_store_n(&gX1ETypecPanEnable, static_cast<int32_t>(typecPan), __ATOMIC_RELEASE);
+        if (gX1EBattLock) IOLockUnlock(gX1EBattLock);
+    }
     sysctl_register_oid(&sysctl__debug_x1e_smem_probe);
     sysctl_register_oid(&sysctl__debug_x1e_batt);
     sysctl_register_oid(&sysctl__debug_x1e_batt_limit);
@@ -5037,13 +5049,6 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
     sysctl_register_oid(&sysctl__debug_x1e_dp_fast);
     sysctl_register_oid(&sysctl__debug_x1e_dp_touch);
     sysctl_register_oid(&sysctl__debug_x1e_dp_usb);
-    {
-        uint32_t typecPan = 0;
-        PE_parse_boot_argn("x1e-typec-pan", &typecPan, sizeof(typecPan));
-        if (typecPan > 3u) typecPan = 2u;
-        gX1EUcsiDeferred = typecPan == 3u;
-        __atomic_store_n(&gX1ETypecPanEnable, static_cast<int32_t>(typecPan), __ATOMIC_RELEASE);
-    }
     x1e_vtpv::publish();
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_start);
     sysctl_register_oid(&sysctl__debug_x1e_fastrpc_status);
@@ -5068,10 +5073,11 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
         PE_parse_boot_argn("x1e-adsp-pas", &adspPas, sizeof(adspPas));
         __atomic_store_n(&gX1EQrtrServloc, qrtrServloc ? 1 : 0, __ATOMIC_RELEASE);
         x1e_adsp_pas::registerCallbacks(x1eAdspPauseGlinkCb, x1eAdspResumeGlinkCb, nullptr);
-        if (qrtrProbe >= 1u) {
+        const bool earlyAdspReady = __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) >= 12;
+        if (qrtrProbe >= 1u || earlyAdspReady) {
             gX1EQrtrEnabled = true;
         }
-        if (battMode >= 1u || qrtrProbe >= 1u) {
+        if (battMode >= 1u || qrtrProbe >= 1u || (earlyAdspReady && adspPas == 2u)) {
             if (!gX1EBattLock) gX1EBattLock = IOLockAlloc();
             if (gX1EBattLock) IOLockLock(gX1EBattLock);
             int brc = x1eBattStartLocked();
@@ -5086,7 +5092,7 @@ static void x1eRegisterCursorSysctls(thread_call_param_t, thread_call_param_t)
                 thread_call_enter_delayed(gX1EAlsFastRpcCall, dl);
             }
         }
-        if (adspPas == 1u || adspPas == 2u) {
+        if ((adspPas == 1u || adspPas == 2u) && __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) < 12) {
             int prc = x1e_adsp_pas::triggerMode(static_cast<int>(adspPas));
             IOLog("[x1e-adsp-pas] boot-init mode=%u rc=%d\n", adspPas, prc);
         }
@@ -5213,7 +5219,18 @@ bool XnuDisplay::start(IOService *provider)
         setProperty("X1EUsb4DisplayReservedMask", (unsigned long long)gX1EDpConnectors.reservedMask, 32);
     }
 #endif
-    (void)x1ePlatformSharedInit();
+    if (X1EPlatformShared *sh = x1ePlatformSharedInit()) {
+        uint32_t adspEarly = 0;
+        PE_parse_boot_argn("x1e-adsp-early", &adspEarly, sizeof(adspEarly));
+        if (adspEarly >= 1u) {
+            int prc = x1e_adsp_pas::runEarlyBringupSync(true /* addonOnly */);
+            __atomic_store_n(&sh->adspEarlyDone,
+                             (prc == 0 && __atomic_load_n(&x1e_adsp_pas::gPas.stage, __ATOMIC_ACQUIRE) >= 12) ? 1u : 2u,
+                             __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&sh->adspEarlyDone, 2u, __ATOMIC_RELEASE);
+        }
+    }
     fRefreshHz = 90;
     PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     if (fRefreshHz < 30 || fRefreshHz > 240)
@@ -5725,7 +5742,7 @@ bool XnuDisplay::checkPendingCopy_gated(bool atVBL)
     }
     bool expired = false;
     if (!written) {
-        const uint32_t hz = (fRefreshHz >= 30 && fRefreshHz <= 240) ? fRefreshHz : 60;
+        const uint32_t hz = (fRefreshHz >= 24 && fRefreshHz <= 240) ? fRefreshHz : 60;
         uint64_t age = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - fPendingSince, &age);
         expired = age >= kSeedWaitTicks * (1000000000ULL / hz);
@@ -5901,7 +5918,7 @@ void XnuDisplay::scheduleNextVBL()
         return;
     }
     uint64_t period = 0;
-    const uint32_t hz = (fRefreshHz >= 30 && fRefreshHz <= 240) ? fRefreshHz : 60;
+    const uint32_t hz = (fRefreshHz >= 24 && fRefreshHz <= 240) ? fRefreshHz : 60;
     nanoseconds_to_absolutetime((1000000000ULL + hz / 2) / hz, &period);
     uint64_t locked = 0, panelPeriod = period;
     if (fDpuMilliHz)
@@ -5967,7 +5984,7 @@ void XnuDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
 void XnuDisplay::vblTick(uint64_t hwTs)
 {
     auto *display = this;
-    const uint32_t tickHz = (display->fRefreshHz >= 30 && display->fRefreshHz <= 240) ? display->fRefreshHz : 60;
+    const uint32_t tickHz = (display->fRefreshHz >= 24 && display->fRefreshHz <= 240) ? display->fRefreshHz : 60;
     const uint64_t vblTs = hwTs ? hwTs : mach_absolute_time();
     uint64_t nominalPeriod = 0;
     nanoseconds_to_absolutetime((1000000000ULL + tickHz / 2) / tickHz, &nominalPeriod);
@@ -6040,7 +6057,7 @@ void XnuDisplay::vblTick(uint64_t hwTs)
     // Dispatch queued early SwapInfo notifications strictly on the 90 Hz VBL grid so WindowServer & CADisplayLink
     // receive rock-solid 1/fRefreshHz presentation deltas without ever stalling swap_submit or swap_wait.
     if (!at<uint16_t>(display, kSwapInfoHeld) && display->fSwapInfoRead != display->fSwapInfoWrite) {
-        const uint32_t hz = (display->fRefreshHz >= 30 && display->fRefreshHz <= 240) ? display->fRefreshHz : 90;
+        const uint32_t hz = (display->fRefreshHz >= 24 && display->fRefreshHz <= 240) ? display->fRefreshHz : 90;
         uint64_t period = 0;
         nanoseconds_to_absolutetime((1000000000ULL + hz / 2) / hz, &period);
         bool dispatchedMain = false;
@@ -7548,7 +7565,7 @@ void XnuDisplay::copyLoop()
                     fSurfFenceMisses++;
                 }
             }
-            const uint32_t rate = fRefreshHz >= 30 && fRefreshHz <= 240 ? fRefreshHz : 60;
+            const uint32_t rate = fRefreshHz >= 24 && fRefreshHz <= 240 ? fRefreshHz : 60;
             const auto elapsedNs = [requestedAt]() {
                 uint64_t elapsed = 0;
                 absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
@@ -9640,7 +9657,8 @@ bool XnuDisplay::dpuDirectFlip(IOSurface *surface, bool refresh, const x1e_gpu::
         fmtInfo = x1e_10bit::classifyFormat(fmt, fDpu10BitEnabled);
         const bool sizeValid = fPanel ? x1e_typec_dp::dpuExternalSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height)) &&
                                         (!__atomic_load_n(&fExternalFast, __ATOMIC_ACQUIRE) ||
-                                         x1e_typec_dp::dpuFastSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height)))
+                                         x1e_typec_dp::dpuFastSourceFits(w, h, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height),
+                                                                         __atomic_load_n(&fExternalPclkKhz, __ATOMIC_ACQUIRE)))
                                       : (w == fVideo.v_width && h == fVideo.v_height);
         if (fmtInfo.kind == x1e_10bit::kScanUnsupported || !sizeValid) {
             fDpuLastFbW = static_cast<uint32_t>(w);
@@ -10039,7 +10057,7 @@ int XnuDisplay::dp0MirrorCtl(int cmd)
             snapshot(true);
             IOLog("XnuDisplay: DP0 %s\n", st->status);
             if (!valid) {
-                if (externalIsFast(st->mode)) st->failFast();
+                if (externalIsFast(st->mode) || st->linkMbps == 8100u) st->failFast();
                 detach();
                 rc = EIO;
             } else if (extend) {
@@ -10805,10 +10823,15 @@ bool XnuDisplay::createDisplayAttributes()
     uint32_t width = fPanelWidth ? fPanelWidth : (fRenderWidth ? fRenderWidth : static_cast<uint32_t>(fVideo.v_width));
     uint32_t height = fPanelHeight ? fPanelHeight : (fRenderHeight ? fRenderHeight : static_cast<uint32_t>(fVideo.v_height));
     const uint32_t maxHz = fHostMaxHz ? fHostMaxHz : fRefreshHz;
+    uint32_t maxTimingWidth = width;
     if (fPanel) {
         fTimingCount = fExternalTimings.count ? fExternalTimings.count : 1u;
-        for (uint32_t index = 0; index < fTimingCount; ++index)
+        if (fTimingCount > kMaxTimings) fTimingCount = kMaxTimings;
+        for (uint32_t index = 0; index < fTimingCount; ++index) {
             fTimingHz[index] = fExternalTimings.count ? fExternalTimings.hz(index) : fRefreshHz;
+            if (fExternalTimings.count && fExternalTimings.modes[index].hdisplay > maxTimingWidth)
+                maxTimingWidth = fExternalTimings.modes[index].hdisplay;
+        }
     } else {
         fTimingCount = x1e_dpu::x1eBuildPanelTimings(fRefreshHz, fDpu90HzMode, fGpu.ready(), maxHz, fTimingHz, kMaxTimings);
     }
@@ -10850,13 +10873,13 @@ bool XnuDisplay::createDisplayAttributes()
             const auto *mode = fPanel && fExternalTimings.count ? &fExternalTimings.modes[i] : nullptr;
             uint8_t timingData[80] = {};
             at<uint32_t>(timingData, 4) = mode ? mode->htotal : hTotal;
-            at<uint32_t>(timingData, 8) = width;
+            at<uint32_t>(timingData, 8) = mode ? mode->hdisplay : width;
             at<uint32_t>(timingData, 12) = mode ? mode->hsyncEnd - mode->hsyncStart : 32u;
             at<uint32_t>(timingData, 16) = mode ? mode->htotal - mode->hsyncEnd : 80u;
             at<uint32_t>(timingData, 20) = mode ? mode->hsyncStart - mode->hdisplay : 48u;
             at<uint32_t>(timingData, 28) = !mode || !mode->hNeg;
             at<uint32_t>(timingData, 36) = mode ? mode->vtotal : fPanel ? 1645u : vTotal;
-            at<uint32_t>(timingData, 40) = height;
+            at<uint32_t>(timingData, 40) = mode ? mode->vdisplay : height;
             at<uint32_t>(timingData, 44) = mode ? mode->vsyncEnd - mode->vsyncStart : fPanel ? 5u : 6u;
             at<uint32_t>(timingData, 48) = mode ? mode->vtotal - mode->vsyncEnd : fPanel ? 36u : 14u;
             at<uint32_t>(timingData, 52) = mode ? mode->vsyncStart - mode->vdisplay : fPanel ? 4u : 3u;
@@ -10903,7 +10926,13 @@ bool XnuDisplay::createDisplayAttributes()
               appendString(transport, "Downstream", fPanel ? "DisplayPort" : "Other")))
             break;
         if (!(appendNumber(sourceLimits, "MaxSrcBufferWidth", 16384) && appendNumber(sourceLimits, "MaxSrcBufferHeight", 16384) &&
-              appendNumber(sourceLimits, "MaxSrcRectWidth", sink ? (fExternalFast ? width : x1e_typec_dp::kExternalMaxSrcWidth) : 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
+              /* On fast sinks, expose up to maxTimingWidth bounded by the 2-LM downscale ceiling so
+               * 4K@90 + 5120x1440 gets 5120 while 4K@120 and 1440p@240 + 4K@60 never advertise freezing HiDPI sizes. */
+              appendNumber(sourceLimits, "MaxSrcRectWidth",
+                           sink ? (fExternalFast
+                                       ? x1e_typec_dp::dpuFastMaxSrcWidth(width, maxTimingWidth, fExternalPclkKhz)
+                                       : x1e_typec_dp::kExternalMaxSrcWidth)
+                                : 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", 0) &&
               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
             break;
         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
@@ -10996,7 +11025,7 @@ IOReturn XnuDisplay::get_timing_attributes_gated(IOMFB::RefreshTimingAttributes 
         IOLog("XnuDisplay: get_timing_attributes_gated() called\n");
     }
     uint64_t *words = reinterpret_cast<uint64_t *>(attributes);
-    if (!words || fRefreshHz < 30 || fRefreshHz > 240)
+    if (!words || fRefreshHz < 24 || fRefreshHz > 240)
         return 0;
     const uint64_t fixed = (uint64_t(1) << 32) / fRefreshHz;
     uint64_t abs = 0;
@@ -11016,12 +11045,24 @@ IOReturn XnuDisplay::set_digital_out_mode(unsigned int colorID, unsigned int tim
     const bool validColor = (colorID == kColorID) || (fDpu10BitEnabled && colorID == kColorID + 1u);
     if (!validColor || timingID < kTimingID || timingID >= kTimingID + fTimingCount)
         return kIOReturnBadArgument;
-    uint32_t hz = fTimingHz[timingID - kTimingID];
+    const uint32_t timingIndex = timingID - kTimingID;
+    uint32_t hz = fTimingHz[timingIndex];
     if (fPanel) {
         if (__atomic_load_n(&gX1EDp0Mirror, __ATOMIC_ACQUIRE) & x1e_typec_dp::kRetiming) return kIOReturnNotReady;
-        if (hz != fRefreshHz) {
-            const IOReturn result = switchExternalRate(hz);
-            if (result != kIOReturnSuccess) return result;
+        if (timingIndex < fExternalTimings.count) {
+            const auto &want = fExternalTimings.modes[timingIndex];
+            if (hz != fRefreshHz || want.hdisplay != fPanelWidth || want.vdisplay != fPanelHeight) {
+                const IOReturn result = switchExternalMode(want);
+                if (result != kIOReturnSuccess) {
+                    const uint32_t curW = fPanelWidth ? fPanelWidth : static_cast<uint32_t>(fVideo.v_width);
+                    const uint32_t curH = fPanelHeight ? fPanelHeight : static_cast<uint32_t>(fVideo.v_height);
+                    at<uint32_t>(this, kDisplayWidth) = curW;
+                    at<uint32_t>(this, kDisplayHeight) = curH;
+                    setProperty("DisplayWidth", static_cast<uint64_t>(curW), 32);
+                    setProperty("DisplayHeight", static_cast<uint64_t>(curH), 32);
+                    return result;
+                }
+            }
         }
     } else if (fDpuVsyncActive && fDpuMdp && fDpu90HzMode >= 1u && (hz == 60u || hz == 90u)) {
         const int curState = dpu90HzState();
@@ -11219,7 +11260,7 @@ IOReturn XnuDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInfoBlob 
         return kIOReturnSuccess;
     }
     if (fCurrentSwapIsMain && fDisplayOn) {
-        const uint32_t hz = (fRefreshHz >= 30 && fRefreshHz <= 240) ? fRefreshHz : 90;
+        const uint32_t hz = (fRefreshHz >= 24 && fRefreshHz <= 240) ? fRefreshHz : 90;
         uint64_t period = fPeriodEst.measured;
         if (!period)
             nanoseconds_to_absolutetime((1000000000ULL + hz / 2) / hz, &period);

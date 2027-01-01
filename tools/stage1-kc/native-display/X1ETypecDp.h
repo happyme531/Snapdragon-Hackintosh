@@ -190,11 +190,20 @@ static constexpr uint8_t  kAuxI2cRd               = 0x1u;
 static constexpr uint8_t  kAuxNativeWr            = 0x8u;
 static constexpr uint8_t  kAuxNativeRd            = 0x9u;
 static constexpr uint8_t  kEdidI2cAddr            = 0x50u;
+static constexpr uint8_t  kEdidSegI2cAddr         = 0x30u;
+static constexpr uint32_t kMaxEdidBlocks          = 4u;
+
+static inline bool isComboDpPort(const PanPortInfo &port)
+{
+    return port.valid && port.mux == 3u && port.svid == 0xff01u &&
+           (port.pinAssign == 4u || port.pinAssign == 6u);
+}
 
 static inline bool desktopPort(const PanPortInfo &port)
 {
-    return port.valid && port.mux == 2u && port.svid == 0xff01u && port.hpd &&
-           (port.pinAssign == 3u || port.pinAssign == 5u);
+    if (!port.valid || port.svid != 0xff01u || !port.hpd) return false;
+    if (port.mux == 2u && (port.pinAssign == 3u || port.pinAssign == 5u)) return true;
+    return isComboDpPort(port);
 }
 
 struct DpConnectors {
@@ -333,6 +342,44 @@ static inline bool ps8830Encode(uint8_t orientation, uint8_t mux, uint8_t pinAss
     outRegs[0] = static_cast<uint8_t>(base | 0x20u);
     outRegs[1] = 0x00u;
     outRegs[2] = 0x00u;
+    return true;
+}
+
+static inline bool ps8830SelectRestoreTarget(const PanPortInfo &p0, const uint8_t saved[3], uint8_t outRegs[3],
+                                             uint8_t qmpComboOri = 0xFFu)
+{
+    if (!outRegs) return false;
+    if (p0.valid && p0.mux == 1u)
+        return ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, outRegs);
+    if (p0.valid && p0.mux == 3u) {
+        const uint8_t wantUsb3 = static_cast<uint8_t>(((p0.orientation == 1u) ? 0x03u : 0x01u) | 0x20u);
+        if (saved && saved[0] == wantUsb3 && saved[2] == 0x00u) {
+            outRegs[0] = saved[0];
+            outRegs[1] = p0.hpd ? saved[1] : static_cast<uint8_t>(saved[1] & ~0x02u);
+            outRegs[2] = 0x00u;
+        } else {
+            outRegs[0] = wantUsb3;
+            outRegs[1] = (p0.pinAssign == 4u || p0.pinAssign == 6u) ? 0x85u : 0x00u;
+            outRegs[2] = 0x00u;
+        }
+        return true;
+    }
+    /* Detach (mux=0 or open-CC !valid): when releasing a combo USB3+DP session whose saved
+     * retimer was Safe Mode (e.g. after USB4 standby handback), restore a healthy 21/23.85.00
+     * profile matching QMP orientation rather than leaving PS8830 stranded in 00.00.00. */
+    const bool savedIsSafe = saved && saved[0] == 0x00u && saved[1] == 0x00u && saved[2] == 0x00u;
+    if (qmpComboOri <= 1u && (!p0.valid || p0.mux == 0u) && (!saved || savedIsSafe)) {
+        outRegs[0] = (qmpComboOri == 1u) ? 0x23u : 0x21u;
+        outRegs[1] = 0x85u;
+        outRegs[2] = 0x00u;
+        return true;
+    }
+    if (p0.valid && p0.mux == 0u)
+        return ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, outRegs);
+    if (!saved) return false;
+    outRegs[0] = saved[0];
+    outRegs[1] = (!p0.valid || !p0.hpd) && (saved[0] & 0x21u) == 0x21u && saved[1] == 0x87u ? 0x85u : saved[1];
+    outRegs[2] = saved[2];
     return true;
 }
 
@@ -544,6 +591,94 @@ static inline int geniI2cXfer(const MmioOps &io, uint8_t addr,
     return rc;
 }
 
+/* Glitch-free PS8830 mode programming matching X1EUsb4Retimer.h ({2,1,0} safe clear, {1,2,0} arm). */
+template <class SleepMs>
+static inline int ps8830Program(const MmioOps &io, const uint8_t before[3], const uint8_t target[3],
+                                bool allowStickyUsb3Bit, uint8_t after[3],
+                                int &outWrc, int &outR1, bool &outStickyUsb3, bool &outArmed,
+                                SleepMs sleepMs)
+{
+    outWrc = 0;
+    outR1 = 0;
+    outStickyUsb3 = false;
+    outArmed = false;
+    after[0] = after[1] = after[2] = 0u;
+
+    const bool enteringSafe = (target[0] == 0x00u && target[1] == 0x00u && target[2] == 0x00u);
+    const bool changed = (before[0] != target[0] || before[1] != target[1] || before[2] != target[2]);
+    const bool wasActive = (before[0] & 0x01u) != 0u;
+
+    const bool inPlaceCombo = !enteringSafe &&
+                              (before[0] & 0x21u) == 0x21u && before[0] == target[0] &&
+                              before[2] == 0x00u && target[2] == 0x00u;
+
+    if (enteringSafe) {
+        const uint8_t safeOrder[3] = {2u, 1u, 0u};
+        for (uint8_t r : safeOrder) {
+            uint8_t pkt[2] = {r, 0x00u};
+            outWrc = geniI2cXfer(io, kPs8830I2cAddr, pkt, 2u, nullptr, 0u);
+            if (outWrc != 0) return -5;
+        }
+    } else if (inPlaceCombo) {
+        /* Same-orientation live USB3+DP combo (e.g. 21/23.85.00 <-> 21/23.87.00):
+         * update reg[1] in place without clearing reg[0] (CONNECTION_PRESENT|USB3_EN)
+         * to Safe Mode so active USB 3.0 devices on the dock never disconnect. */
+        if (before[1] != target[1]) {
+            uint8_t pkt[2] = {1u, target[1]};
+            outWrc = geniI2cXfer(io, kPs8830I2cAddr, pkt, 2u, nullptr, 0u);
+            if (outWrc != 0) return -5;
+        }
+        outArmed = true;
+    } else {
+        if (wasActive && changed) {
+            const uint8_t safeOrder[3] = {2u, 1u, 0u};
+            for (uint8_t r : safeOrder) {
+                uint8_t pkt[2] = {r, 0x00u};
+                outWrc = geniI2cXfer(io, kPs8830I2cAddr, pkt, 2u, nullptr, 0u);
+                if (outWrc != 0) return -5;
+            }
+            sleepMs(30u);
+        }
+        const uint8_t armOrder[3] = {1u, 2u, 0u};
+        for (uint8_t r : armOrder) {
+            uint8_t pkt[2] = {r, target[r]};
+            outWrc = geniI2cXfer(io, kPs8830I2cAddr, pkt, 2u, nullptr, 0u);
+            if (outWrc != 0) return -5;
+        }
+        outArmed = true;
+    }
+
+    sleepMs(30u);
+    uint8_t regIdx = 0u;
+    outR1 = geniI2cXfer(io, kPs8830I2cAddr, &regIdx, 1u, after, 3u);
+    if (outR1 != 0) return -5;
+
+    const bool usb3BitOnly = !enteringSafe &&
+                             after[1] == target[1] && after[2] == target[2] &&
+                             (target[0] & 0x20u) == 0u &&
+                             after[0] == static_cast<uint8_t>(target[0] | 0x20u);
+    if (usb3BitOnly) {
+        uint8_t retryPkt[2] = {0u, target[0]};
+        outWrc = geniI2cXfer(io, kPs8830I2cAddr, retryPkt, 2u, nullptr, 0u);
+        if (outWrc != 0) return -5;
+        sleepMs(20u);
+        outR1 = geniI2cXfer(io, kPs8830I2cAddr, &regIdx, 1u, after, 3u);
+        if (outR1 != 0) return -5;
+    }
+
+    if (after[0] == target[0] && after[1] == target[1] && after[2] == target[2])
+        return 0;
+
+    if (allowStickyUsb3Bit && !enteringSafe &&
+        after[1] == target[1] && after[2] == target[2] &&
+        (target[0] & 0x20u) == 0u &&
+        after[0] == static_cast<uint8_t>(target[0] | 0x20u)) {
+        outStickyUsb3 = true;
+        return 0;
+    }
+    return -5;
+}
+
 static inline void dpAuxClearPhyIntr(const MmioOps &io)
 {
     /* Same sequence msm_dp_aux_clear_hw_interrupts uses on PHY_AUX_INTERRUPT_CLEAR. */
@@ -640,7 +775,8 @@ static inline int dpAuxTransfer(const MmioOps &io, uint8_t cmd, uint32_t addr,
         if (got & (kDpIntrNackDefer | kDpIntrI2cDefer)) {
             io.delayUs(io.ctx, 500u);
             rc = -11;
-            if (++defers < 32) --attempt; /* a busy sink or repeater is not a failed transfer */
+            const int maxDefers = isI2c ? 80 : 32;
+            if (++defers < maxDefers) --attempt; /* a busy sink, MST hub or repeater is not a failed transfer */
             continue;
         }
         if (got & kDpIntrI2cNack) {
@@ -650,26 +786,79 @@ static inline int dpAuxTransfer(const MmioOps &io, uint8_t cmd, uint32_t addr,
         }
         rc = (got & kDpIntrAny) ? -5 : -110;
         dpAuxInit(io);
+        /* For I2C reads, never blindly retry without the caller re-sending E-DDC segment (0x30) + offset (0x50). */
+        if (isI2c && isRead) break;
     }
     return rc;
 }
 
-/* EDID block read over I2C-over-AUX, matching msm's per-chunk pattern:
- * WRITE+MOT offset (NO_SEND_ADDR|NO_SEND_STOP) then READ 16 (NO_SEND_ADDR, STOP). */
-static inline int dpAuxReadEdidBlock(const MmioOps &io, uint8_t block, uint8_t out[128],
-                                     uint32_t *outIntr = nullptr, uint32_t *outFailPos = nullptr)
+static inline int dpAuxReadEdidBlockChunk(const MmioOps &io, uint8_t block, uint32_t chunk, uint8_t out[128],
+                                          uint32_t *outIntr = nullptr, uint32_t *outFailPos = nullptr,
+                                          bool *outReadWrongCnt = nullptr)
 {
-    if (!out) return -22;
-    for (uint32_t pos = 0; pos < 128u; pos += 16u) {
-        uint8_t off = static_cast<uint8_t>((uint32_t(block & 1u) * 128u) + pos);
-        int rc = dpAuxTransfer(io, kAuxI2cWrMot, kEdidI2cAddr, &off, 1u, true, outIntr);
-        if (rc == 0) rc = dpAuxTransfer(io, kAuxI2cRd, kEdidI2cAddr, out + pos, 16u, true, outIntr);
+    if (outReadWrongCnt) *outReadWrongCnt = false;
+    if (!out || !chunk || chunk > 16u || (128u % chunk) != 0u) return -22;
+    const uint8_t seg = static_cast<uint8_t>(block >> 1u);
+    for (uint32_t pos = 0; pos < 128u; pos += chunk) {
+        int rc = 0;
+        uint32_t intr = 0u;
+        bool openMot = false;
+        if (seg != 0u) {
+            uint8_t segVal = seg;
+            rc = dpAuxTransfer(io, kAuxI2cWrMot, kEdidSegI2cAddr, &segVal, 1u, true, &intr);
+            if (rc == 0) openMot = true;
+        }
+        if (rc == 0) {
+            uint8_t off = static_cast<uint8_t>((uint32_t(block & 1u) * 128u) + pos);
+            rc = dpAuxTransfer(io, kAuxI2cWrMot, kEdidI2cAddr, &off, 1u, true, &intr);
+            if (rc == 0) openMot = true;
+        }
+        bool readFailed = false;
+        if (rc == 0) {
+            rc = dpAuxTransfer(io, kAuxI2cRd, kEdidI2cAddr, out + pos, chunk, true, &intr);
+            if (rc != 0) readFailed = true;
+        }
         if (rc != 0) {
+            if (outIntr) *outIntr = intr;
             if (outFailPos) *outFailPos = pos;
+            if (outReadWrongCnt && readFailed && (intr & kDpIntrWrongCnt)) *outReadWrongCnt = true;
+            if (openMot) {
+                /* Emit an I2C STOP (1-byte read without NO_SEND_STOP) so MOT and E-DDC segment reset cleanly. */
+                uint8_t dummy = 0u;
+                (void)dpAuxTransfer(io, kAuxI2cRd, kEdidI2cAddr, &dummy, 1u, true, nullptr);
+            }
             return rc;
         }
+        if (outIntr) *outIntr = intr;
     }
     return 0;
+}
+
+/* EDID / E-DDC block read over I2C-over-AUX, matching msm's per-chunk pattern:
+ * [WRITE+MOT 0x30 segment for block>=2], WRITE+MOT 0x50 offset, READ chunk (STOP).
+ * Steps down chunk size (16 -> 8 -> 4 -> 1) ONLY when an I2C READ reports WRONG_READ_DATA_COUNT. */
+static inline int dpAuxReadEdidBlock(const MmioOps &io, uint8_t block, uint8_t out[128],
+                                     uint32_t *outIntr = nullptr, uint32_t *outFailPos = nullptr,
+                                     uint32_t *ioChunk = nullptr)
+{
+    if (!out) return -22;
+    static constexpr uint32_t kChunks[] = {16u, 8u, 4u, 1u};
+    const uint32_t startChunk = (ioChunk && *ioChunk && *ioChunk <= 16u && (128u % *ioChunk) == 0u) ? *ioChunk : 16u;
+    int rc = -5;
+    for (uint32_t chunk : kChunks) {
+        if (chunk > startChunk) continue;
+        uint32_t intr = 0u, failPos = 0u;
+        bool readWrongCnt = false;
+        rc = dpAuxReadEdidBlockChunk(io, block, chunk, out, &intr, &failPos, &readWrongCnt);
+        if (outIntr) *outIntr = intr;
+        if (outFailPos) *outFailPos = failPos;
+        if (rc == 0) {
+            if (ioChunk) *ioChunk = chunk;
+            return 0;
+        }
+        if (!readWrongCnt) return rc;
+    }
+    return rc;
 }
 
 // ============================================================================
@@ -788,17 +977,31 @@ static inline bool phyPoll(const MmioOps &io, uint32_t off, uint32_t bit, uint32
     return false;
 }
 
+/* In 2-lane combo USB3+DP mode, normal orientation (!flipped) routes USB3 to TXA
+ * and DP to TXB (PD_CTL=0x75, bias1=0x3F); flipped swaps them (PD_CTL=0x6D, bias0=0x3F). */
+static inline uint32_t qmpDpTxBlockFor(bool flipped)
+{
+    return flipped ? kQmpTxaOff : kQmpTxbOff;
+}
+
 /* Swing/pre-emphasis for the active lanes (qmp_combo_configure_dp_swing). */
-static inline bool qmpDpSetSwing(const MmioOps &io, uint16_t mbps, uint8_t v, uint8_t p)
+static inline bool qmpDpSetSwing(const MmioOps &io, uint16_t mbps, uint8_t v, uint8_t p,
+                                 bool comboUsb3 = false, bool flipped = false)
 {
     if (v > 3u || p > 3u) return false;
     const bool hi = mbps > 2700u;
     const uint8_t sw = hi ? kDpSwingHi[v][p] : kDpSwingLo[v][p];
     const uint8_t pe = hi ? kDpPreHi[v][p] : kDpPreLo[v][p];
     if (sw == 0xFFu || pe == 0xFFu) return false;
-    for (uint32_t tx : kQmpDpTxBlocks) {
+    if (comboUsb3) {
+        const uint32_t tx = qmpDpTxBlockFor(flipped);
         io.wr32(io.ctx, tx + kQmpTxDrvLvl, uint32_t(sw) | 0x20u);
         io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, uint32_t(pe) | 0x20u);
+    } else {
+        for (uint32_t tx : kQmpDpTxBlocks) {
+            io.wr32(io.ctx, tx + kQmpTxDrvLvl, uint32_t(sw) | 0x20u);
+            io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, uint32_t(pe) | 0x20u);
+        }
     }
     return true;
 }
@@ -808,29 +1011,39 @@ struct PhyBringUp {
     uint32_t cReady = 0u, cmn = 0u, status = 0u;
 };
 
-/* DP main-link power-on for 4 lanes, normal or flipped orientation
+/* DP main-link power-on for 1/2/4 lanes, normal or flipped orientation
  * (qmp_combo_dp_power_on -> serdes_init, tx tables, v4 configure_dp_tx,
  * v4 configure_dp_phy incl. v3 configure_dp_clocks). COM must already be in
- * DP mode and AUX initialised (ctrl=3). */
-static inline PhyBringUp qmpDpPhyPowerOn(const MmioOps &io, const DpRate &r, uint8_t lanes, bool flipped)
+ * DP or combo USB3+DP mode and AUX initialised (ctrl=3).
+ * When comboUsb3 && lanes <= 2u, only the DP TX block is programmed so live USB3 is untouched. */
+static inline PhyBringUp qmpDpPhyPowerOn(const MmioOps &io, const DpRate &r, uint8_t lanes, bool flipped,
+                                         bool comboUsb3 = false)
 {
     PhyBringUp res{};
     const uint32_t S = kQmpDpSerdesOff, P = kQmpDpPhyOff;
+    const bool singleTx = comboUsb3 && lanes <= 2u;
+    const uint32_t dpTx = qmpDpTxBlockFor(flipped);
+
     phyWriteTbl(io, S, kQmpV6N4DpSerdes, sizeof(kQmpV6N4DpSerdes) / sizeof(RegVal));
     if (r.mbps == 1620) phyWriteTbl(io, S, kQmpV6N4DpSerdesRbr, 14);
     else if (r.mbps == 2700) phyWriteTbl(io, S, kQmpV6N4DpSerdesHbr, 14);
     else if (r.mbps == 5400) phyWriteTbl(io, S, kQmpV6N4DpSerdesHbr2, 14);
     else if (r.mbps == 8100) phyWriteTbl(io, S, kQmpV6N4DpSerdesHbr3, 14);
     else { res.err = kPhyErrRate; return res; }
-    phyWriteTbl(io, kQmpTxaOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
-    phyWriteTbl(io, kQmpTxbOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
-
-    /* configure_dp_tx: defaults, then swing level 0/0 */
-    for (uint32_t tx : kQmpDpTxBlocks) {
-        io.wr32(io.ctx, tx + kQmpTxDrvLvl, 0x27u);
-        io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, 0x20u);
+    if (singleTx) {
+        phyWriteTbl(io, dpTx, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
+        io.wr32(io.ctx, dpTx + kQmpTxDrvLvl, 0x27u);
+        io.wr32(io.ctx, dpTx + kQmpTxEmpPost1Lvl, 0x20u);
+    } else {
+        phyWriteTbl(io, kQmpTxaOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
+        phyWriteTbl(io, kQmpTxbOff, kQmpV6N4DpTx, sizeof(kQmpV6N4DpTx) / sizeof(RegVal));
+        /* configure_dp_tx: defaults, then swing level 0/0 */
+        for (uint32_t tx : kQmpDpTxBlocks) {
+            io.wr32(io.ctx, tx + kQmpTxDrvLvl, 0x27u);
+            io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, 0x20u);
+        }
     }
-    (void)qmpDpSetSwing(io, r.mbps, 0u, 0u);
+    (void)qmpDpSetSwing(io, r.mbps, 0u, 0u, singleTx, flipped);
 
     /* configure_dp_phy_common */
     io.wr32(io.ctx, P + kQmpDpPhyCfg1, 0x0Fu);
@@ -861,18 +1074,29 @@ static inline PhyBringUp qmpDpPhyPowerOn(const MmioOps &io, const DpRate &r, uin
         bias0 = flipped ? 0x3Eu : 0x15u; bias1 = flipped ? 0x15u : 0x3Eu;
         drvr0 = flipped ? 0x13u : 0x10u; drvr1 = flipped ? 0x10u : 0x13u;
     }
-    io.wr32(io.ctx, kQmpTxaOff + kQmpTxHighzDrvrEn, drvr0);
-    io.wr32(io.ctx, kQmpTxaOff + kQmpTxTransceiverBiasEn, bias0);
-    io.wr32(io.ctx, kQmpTxbOff + kQmpTxHighzDrvrEn, drvr1);
-    io.wr32(io.ctx, kQmpTxbOff + kQmpTxTransceiverBiasEn, bias1);
+    if (singleTx) {
+        io.wr32(io.ctx, dpTx + kQmpTxHighzDrvrEn, flipped ? drvr0 : drvr1);
+        io.wr32(io.ctx, dpTx + kQmpTxTransceiverBiasEn, flipped ? bias0 : bias1);
+    } else {
+        io.wr32(io.ctx, kQmpTxaOff + kQmpTxHighzDrvrEn, drvr0);
+        io.wr32(io.ctx, kQmpTxaOff + kQmpTxTransceiverBiasEn, bias0);
+        io.wr32(io.ctx, kQmpTxbOff + kQmpTxHighzDrvrEn, drvr1);
+        io.wr32(io.ctx, kQmpTxbOff + kQmpTxTransceiverBiasEn, bias1);
+    }
     io.wr32(io.ctx, P + kQmpDpPhyCfg, 0x18u);
     io.delayUs(io.ctx, 2000u);
     io.wr32(io.ctx, P + kQmpDpPhyCfg, 0x19u);
     if (!phyPoll(io, P + kQmpDpPhyStatus, 2u, 10000u, &res.status)) { res.err = kPhyErrFinal; return res; }
-    for (uint32_t tx : kQmpDpTxBlocks) {
-        io.wr32(io.ctx, tx + kQmpTxPolInv, 0x0Au);
-        io.wr32(io.ctx, tx + kQmpTxDrvLvl, 0x27u);
-        io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, 0x20u);
+    if (singleTx) {
+        io.wr32(io.ctx, dpTx + kQmpTxPolInv, 0x0Au);
+        io.wr32(io.ctx, dpTx + kQmpTxDrvLvl, 0x27u);
+        io.wr32(io.ctx, dpTx + kQmpTxEmpPost1Lvl, 0x20u);
+    } else {
+        for (uint32_t tx : kQmpDpTxBlocks) {
+            io.wr32(io.ctx, tx + kQmpTxPolInv, 0x0Au);
+            io.wr32(io.ctx, tx + kQmpTxDrvLvl, 0x27u);
+            io.wr32(io.ctx, tx + kQmpTxEmpPost1Lvl, 0x20u);
+        }
     }
     return res;
 }
@@ -1102,9 +1326,10 @@ static inline void dpMaxAdjust(const uint8_t st[6], uint8_t lanes, uint8_t &v, u
 
 static inline bool dpApplyVxPx(const MmioOps &dp, const MmioOps &phy, uint16_t mbps, uint8_t lanes,
                                uint8_t pattern, uint8_t v, uint8_t p, bool withPattern,
-                               uint32_t patternReg, bool fromSource)
+                               uint32_t patternReg, bool fromSource,
+                               bool comboUsb3 = false, bool flipped = false)
 {
-    if (fromSource) (void)qmpDpSetSwing(phy, mbps, v, p); /* else a repeater drives this segment */
+    if (fromSource) (void)qmpDpSetSwing(phy, mbps, v, p, comboUsb3 && lanes <= 2u, flipped); /* else a repeater drives this segment */
     uint8_t b[5] = {};
     uint32_t off = 0;
     if (withPattern) b[off++] = pattern;
@@ -1170,12 +1395,14 @@ static inline int dpReadLaneStatus(const MmioOps &dp, const TrainSegment &seg, u
 
 /* Clock recovery (TPS1), then equalisation (TPS4, TPS3 or TPS2) on one segment. */
 static inline void dpTrainOneSegment(const MmioOps &dp, const MmioOps &phy, const DpRate &r, uint8_t lanes, uint8_t tps,
-                                     const TrainSegment &seg, LinkTrainResult &res)
+                                     const TrainSegment &seg, LinkTrainResult &res,
+                                     bool comboUsb3 = false, bool flipped = false)
 {
     res.rc = -1;
     res.segment = seg.repeater;
     auto apply = [&](uint8_t pattern, uint8_t v, uint8_t p, bool withPattern) {
-        return dpApplyVxPx(dp, phy, r.mbps, lanes, pattern, v, p, withPattern, seg.pattern(), seg.fromSource);
+        return dpApplyVxPx(dp, phy, r.mbps, lanes, pattern, v, p, withPattern, seg.pattern(), seg.fromSource,
+                           comboUsb3, flipped);
     };
     res.stage = 1;
     if (!dpSetPatternState(dp, 0x1u, &res.readyFail)) { res.rc = -110; return; }
@@ -1230,7 +1457,8 @@ static inline uint32_t dpTrainInterval(uint8_t raw, uint32_t none)
 
 /* Link training. Assumes PHY and link clocks are up. With repeaters, the one next to us goes first and the sink last. */
 static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &phy, const DpRate &r,
-                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters)
+                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters,
+                                          bool comboUsb3 = false, bool flipped = false)
 {
     LinkTrainResult res{};
     res.repeaters = repeaters;
@@ -1258,7 +1486,7 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
         uint8_t interval = 0u;
         (void)dpcdR(dp, lttprBase(n) + 0x10u, &interval, 1u);
         const TrainSegment seg{n, n == repeaters, 100u, dpTrainInterval(interval, 400u)};
-        dpTrainOneSegment(dp, phy, r, lanes, tps, seg, res);
+        dpTrainOneSegment(dp, phy, r, lanes, tps, seg, res, comboUsb3, flipped);
         uint8_t off = 0u;
         if (!dpcdW(dp, seg.pattern(), &off, 1u) && !res.rc) res.rc = -5;
         if (res.rc != 0) return res;
@@ -1267,12 +1495,13 @@ static inline LinkTrainResult dpTrainPatterns(const MmioOps &dp, const MmioOps &
     /* From DPCD 1.4 on the sink's interval only covers equalisation; clock recovery is read after 100 us. */
     const TrainSegment sink{0u, repeaters == 0u, caps[0] < 0x14u ? dpTrainInterval(caps[14], 100u) : 100u,
                             dpTrainInterval(caps[14], 400u)};
-    dpTrainOneSegment(dp, phy, r, lanes, tps, sink, res);
+    dpTrainOneSegment(dp, phy, r, lanes, tps, sink, res, comboUsb3, flipped);
     return res;
 }
 
 static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy, const DpRate &rate,
-                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters = 0u)
+                                          uint8_t lanes, const uint8_t caps[16], uint8_t repeaters = 0u,
+                                          bool comboUsb3 = false, bool flipped = false)
 {
     if (!validSinkCaps(caps) || (lanes != 1u && lanes != 2u && lanes != 4u) ||
         lanes > (caps[2] & 0x1fu) || rate.bwCode > caps[1]) {
@@ -1280,7 +1509,7 @@ static inline LinkTrainResult dpLinkTrain(const MmioOps &dp, const MmioOps &phy,
         invalid.rc = -22;
         return invalid;
     }
-    LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps, repeaters);
+    LinkTrainResult result = dpTrainPatterns(dp, phy, rate, lanes, caps, repeaters, comboUsb3, flipped);
     uint8_t disable = 0u;
     if (!dpcdW(dp, 0x102u, &disable, 1u) && !result.rc) result.rc = -5;
     dp.wr32(dp.ctx, kDpStateCtrl, 0u);
@@ -1402,36 +1631,14 @@ static inline uint32_t modeMilliHz(const VideoMode &mode)
     return total ? (uint64_t(mode.pclkKhz) * 1000000u + total / 2u) / total : 0u;
 }
 
-static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow);
-
 struct ExternalTimings {
-    VideoMode modes[3]{};
+    static constexpr uint32_t kMaxModes = 12u;
+    VideoMode modes[kMaxModes]{};
     uint32_t count = 0;
 
     uint32_t hz(uint32_t index) const { return (modeMilliHz(modes[index]) + 500u) / 1000u; }
 
-    void build(const VideoMode &active, const uint8_t *edid, uint32_t length, uint32_t mbps, uint32_t lanes)
-    {
-        count = 1;
-        modes[0] = active;
-        if (mbps == 8100u && lanes == 4u && externalSlowTiming(active, edid, length, modes[1])) count = 2;
-        if (mbps != 5400u || lanes != 4u || !edid || length < 128u) return;
-        EdidSummary summary{};
-        VideoMode normal{}, fast{}, highest{};
-        if (!parseEdidBlock0(edid, summary) || summary.product != 0xbc5au || strcmp(summary.mfg, "CYS") ||
-            !videoModeFromEdid(summary, normal) || normal.pclkKhz != 267800u ||
-            normal.hdisplay != 2560u || normal.vdisplay != 1600u || normal.htotal != 2720u ||
-            normal.vtotal != 1641u || normal.hsyncStart != 2608u || normal.hsyncEnd != 2640u ||
-            normal.vsyncStart != 1603u || normal.vsyncEnd != 1608u || normal.hNeg || !normal.vNeg)
-            return;
-        const bool hasFast = fastMirrorMode(edid, normal, fast) && fast.pclkKhz == 535620u;
-        if (hz(0) == 144u && cta144Mode(edid, length, normal, highest) && active.pclkKhz == highest.pclkKhz) {
-            if (hasFast) modes[count++] = fast;
-        } else if (hz(0) != 120u || !hasFast || active.pclkKhz != fast.pclkKhz) {
-            return;
-        }
-        modes[count++] = normal;
-    }
+    inline void build(const VideoMode &active, const uint8_t *edid, uint32_t length, uint32_t mbps, uint32_t lanes);
 };
 
 static inline bool validFrameSample(uint32_t frames, uint64_t elapsedNs, uint32_t hz)
@@ -1624,11 +1831,20 @@ static inline bool ctaVicMode(uint8_t vic, VideoMode &m)
 {
     struct Entry { uint8_t vic; uint32_t pclk; uint16_t h[4], v[4]; };
     static constexpr Entry kModes[] = {
-        {4,   74250u, {1280, 1390, 1430, 1650}, {720, 725, 730, 750}},
-        {16, 148500u, {1920, 2008, 2052, 2200}, {1080, 1084, 1089, 1125}},
-        {63, 297000u, {1920, 2008, 2052, 2200}, {1080, 1084, 1089, 1125}},
-        {95, 297000u, {3840, 4016, 4104, 4400}, {2160, 2168, 2178, 2250}},
-        {97, 594000u, {3840, 4016, 4104, 4400}, {2160, 2168, 2178, 2250}},
+        {4,    74250u, {1280, 1390, 1430, 1650}, {720,  725,  730,  750}},
+        {16,  148500u, {1920, 2008, 2052, 2200}, {1080, 1084, 1089, 1125}},
+        {19,   74250u, {1280, 1720, 1760, 1980}, {720,  725,  730,  750}},
+        {31,  148500u, {1920, 2448, 2492, 2640}, {1080, 1084, 1089, 1125}},
+        {34,   74250u, {1920, 2008, 2052, 2200}, {1080, 1084, 1089, 1125}},
+        {63,  297000u, {1920, 2008, 2052, 2200}, {1080, 1084, 1089, 1125}},
+        {64,  297000u, {1920, 2448, 2492, 2640}, {1080, 1084, 1089, 1125}},
+        {93,  297000u, {3840, 5116, 5204, 5500}, {2160, 2168, 2178, 2250}},
+        {94,  297000u, {3840, 4896, 4984, 5280}, {2160, 2168, 2178, 2250}},
+        {95,  297000u, {3840, 4016, 4104, 4400}, {2160, 2168, 2178, 2250}},
+        {96,  594000u, {3840, 4896, 4984, 5280}, {2160, 2168, 2178, 2250}},
+        {97,  594000u, {3840, 4016, 4104, 4400}, {2160, 2168, 2178, 2250}},
+        {117,1188000u, {3840, 4896, 4984, 5280}, {2160, 2168, 2178, 2250}},
+        {118,1188000u, {3840, 4016, 4104, 4400}, {2160, 2168, 2178, 2250}},
     };
     for (const auto &e : kModes) {
         if (e.vic != vic) continue;
@@ -1641,39 +1857,83 @@ static inline bool ctaVicMode(uint8_t vic, VideoMode &m)
     return false;
 }
 
+static inline uint32_t buildConsistentEdid(const uint8_t *src, uint32_t length, uint8_t *dst, uint32_t cap)
+{
+    if (!src || !dst || length < 128u || cap < 128u) return 0u;
+    uint32_t blocks = length / 128u;
+    if (blocks > cap / 128u) blocks = cap / 128u;
+    const uint32_t declared = uint32_t(src[126]) + 1u;
+    if (blocks > declared) blocks = declared;
+    if (blocks > kMaxEdidBlocks) blocks = kMaxEdidBlocks;
+    const bool truncated = (blocks < declared);
+    /* An E-EDID 1.3 Block Map (tag 0xF0) at Block 1 is invalid as the sole extension block when truncated to 256B. */
+    if (blocks == 2u && src[128] == 0xF0u) blocks = 1u;
+    const uint32_t outLen = blocks * 128u;
+    memcpy(dst, src, outLen);
+    auto fixSum = [](uint8_t *blk) {
+        uint32_t sum = 0u;
+        for (uint32_t i = 0u; i < 127u; ++i) sum += blk[i];
+        blk[127] = static_cast<uint8_t>((256u - (sum & 255u)) & 255u);
+    };
+    if (truncated && blocks >= 3u && dst[128] == 0xF0u) {
+        /* Zero map entries beyond the last present block (Block 2 -> dst[129], Block 3 -> dst[130], ...). */
+        for (uint32_t i = 128u + blocks - 1u; i < 255u; ++i) dst[i] = 0u;
+        fixSum(dst + 128u);
+    }
+    const uint8_t actualExt = static_cast<uint8_t>(blocks - 1u);
+    if (dst[126] != actualExt) {
+        dst[126] = actualExt;
+        fixSum(dst);
+    }
+    return outLen;
+}
+
 template <class Visit>
 static inline void forEachEdidMode(const uint8_t *edid, uint32_t length, Visit visit)
 {
+    if (!edid || length < 128u) return;
     EdidSummary timing{};
     VideoMode mode{};
     for (uint32_t index = 0; index < 4u; ++index)
         if (parseEdidBlock0(edid, timing, index) && videoModeFromEdid(timing, mode)) visit(mode);
-    if (length < 256u || !edid[126] || !edidBlockSumOk(edid + 128)) return;
-    const uint8_t *ext = edid + 128;
-    if (ext[0] == 0x02u && ext[1] >= 3u) {
-        const uint32_t end = ext[2] >= 4u && ext[2] <= 127u ? ext[2] : 0u;
-        for (uint32_t at = 4; at < end;) {
-            const uint32_t tag = ext[at] >> 5, count = ext[at] & 31u;
-            if (at + 1u + count > end) break;
-            for (uint32_t i = 0; tag == 2u && i < count; ++i) {
-                const uint8_t svd = ext[at + 1u + i];
-                const uint8_t vic = (svd >= 129u && svd <= 192u) ? uint8_t(svd & 127u) : svd;   /* native bit */
-                if (ctaVicMode(vic, mode)) visit(mode);
+    const uint32_t maxBlocks = length / 128u;
+    const uint32_t declaredBlocks = uint32_t(edid[126]) + 1u;
+    const uint32_t blockCount = declaredBlocks < maxBlocks ? declaredBlocks : maxBlocks;
+    for (uint32_t blk = 1u; blk < blockCount; ++blk) {
+        const uint8_t *ext = edid + blk * 128u;
+        if (!edidBlockSumOk(ext)) continue;
+        if (ext[0] == 0x02u && ext[1] >= 3u) {
+            const uint32_t end = ext[2] >= 4u && ext[2] <= 127u ? ext[2] : 0u;
+            for (uint32_t at = 4; at < end;) {
+                const uint32_t tag = ext[at] >> 5, count = ext[at] & 31u;
+                if (at + 1u + count > end) break;
+                for (uint32_t i = 0; tag == 2u && i < count; ++i) {
+                    const uint8_t svd = ext[at + 1u + i];
+                    const uint8_t vic = (svd >= 129u && svd <= 192u) ? uint8_t(svd & 127u) : svd;   /* native bit */
+                    if (ctaVicMode(vic, mode)) visit(mode);
+                }
+                at += 1u + count;
             }
-            at += 1u + count;
-        }
-        for (uint32_t at = end; end && at + 18u <= 127u; at += 18u)
-            if (parseEdidBlock0(edid, timing, 0, ext + at) && videoModeFromEdid(timing, mode)) visit(mode);
-    } else if (ext[0] == 0x70u) {
-        /* DisplayID section: tag, version, length, type, extension count, then data blocks */
-        const uint32_t stop = 5u + ext[2] <= 127u ? 5u + ext[2] : 0u;
-        for (uint32_t at = 5; at + 3u <= stop;) {
-            const uint32_t tag = ext[at], bytes = ext[at + 2u];
-            if ((!tag && !bytes) || at + 3u + bytes > stop) break;
-            if (tag == 0x03u || (tag == 0x22u && !(ext[at + 1u] & 0x70u)))
-                for (uint32_t i = 0; i + 20u <= bytes; i += 20u)
-                    if (displayIdTiming(ext + at + 3u + i, tag == 0x22u, mode)) visit(mode);
-            at += 3u + bytes;
+            for (uint32_t at = end; end && at + 18u <= 127u; at += 18u)
+                if (parseEdidBlock0(edid, timing, 0, ext + at) && videoModeFromEdid(timing, mode)) visit(mode);
+        } else if (ext[0] == 0x70u) {
+            /* DisplayID 1.3/2.0: one or more sections starting at byte 1: ver, len, type, extCnt, data[len], csum (<127) */
+            for (uint32_t sec = 1u; sec + 6u <= 127u;) {
+                const uint8_t ver = ext[sec];
+                const uint32_t secLen = ext[sec + 1u];
+                if (((ver & 0xF0u) != 0x10u && (ver & 0xF0u) != 0x20u) || !secLen || sec + 5u + secLen > 127u) break;
+                const uint32_t stop = sec + 4u + secLen;
+                for (uint32_t at = sec + 4u; at + 3u <= stop;) {
+                    const uint32_t tag = ext[at], bytes = ext[at + 2u];
+                    if ((!tag && !bytes) || at + 3u + bytes > stop) break;
+                    if ((tag == 0x03u && (ver & 0xF0u) == 0x10u) ||
+                        (tag == 0x22u && (ver & 0xF0u) == 0x20u && !(ext[at + 1u] & 0x70u)))
+                        for (uint32_t i = 0; i + 20u <= bytes; i += 20u)
+                            if (displayIdTiming(ext + at + 3u + i, tag == 0x22u, mode)) visit(mode);
+                    at += 3u + bytes;
+                }
+                sec = stop + 1u;
+            }
         }
     }
 }
@@ -1701,17 +1961,100 @@ static inline bool externalWantsHbr3(const uint8_t *edid, uint32_t length, uint3
 {
     EdidSummary summary{};
     VideoMode now{}, fast{};
-    if (!edid || length < 128u || lanes != 4u || !parseEdidBlock0(edid, summary) || isCysPanel(summary)) return false;
-    return bestExternalMode(edid, length, 8100u, lanes, 240u, fast) && externalIsFast(fast) &&
-           (!bestExternalMode(edid, length, 5400u, lanes, 240u, now) ||
-            uint64_t(fast.hdisplay) * fast.vdisplay >= uint64_t(now.hdisplay) * now.vdisplay);
+    if (!edid || length < 128u || (lanes != 4u && lanes != 2u) || !parseEdidBlock0(edid, summary) || isCysPanel(summary))
+        return false;
+    if (lanes == 4u) {
+        return bestExternalMode(edid, length, 8100u, 4u, 240u, fast) && externalIsFast(fast) &&
+               (!bestExternalMode(edid, length, 5400u, 4u, 240u, now) ||
+                uint64_t(fast.hdisplay) * fast.vdisplay >= uint64_t(now.hdisplay) * now.vdisplay);
+    }
+    if (!bestExternalMode(edid, length, 8100u, 2u, 240u, fast)) return false;
+    if (!bestExternalMode(edid, length, 5400u, 2u, 240u, now)) return true;
+    const bool fastNative = fast.hdisplay == summary.hActive && fast.vdisplay == summary.vActive;
+    const bool nowNative  = now.hdisplay == summary.hActive && now.vdisplay == summary.vActive;
+    if (fastNative != nowNative) return fastNative;
+    const uint64_t fastArea = uint64_t(fast.hdisplay) * fast.vdisplay;
+    const uint64_t nowArea  = uint64_t(now.hdisplay) * now.vdisplay;
+    if (fastArea != nowArea) return fastArea > nowArea;
+    return modeMilliHz(fast) > modeMilliHz(now);
 }
 
 /* The second refresh rate to publish next to a fast mode: same picture, at most 60 Hz. */
-static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow)
+static inline bool externalSlowTiming(const VideoMode &fast, const uint8_t *edid, uint32_t length, VideoMode &slow,
+                                      uint32_t lanes = 4u)
 {
-    return externalIsFast(fast) && bestExternalMode(edid, length, 8100u, 4u, 60u, slow) && !externalIsFast(slow) &&
+    return externalIsFast(fast) && bestExternalMode(edid, length, 8100u, lanes, 60u, slow) && !externalIsFast(slow) &&
            slow.hdisplay == fast.hdisplay && slow.vdisplay == fast.vdisplay;
+}
+
+inline void ExternalTimings::build(const VideoMode &active, const uint8_t *edid, uint32_t length,
+                                   uint32_t mbps, uint32_t lanes)
+{
+    count = 1u;
+    modes[0] = active;
+    if (!mbps || !lanes || !edid || length < 128u) return;
+    DpRate rate{};
+    if (!dpRateFor(mbps, rate)) return;
+    EdidSummary summary{};
+    if (!parseEdidBlock0(edid, summary)) return;
+    const uint32_t activeHz = hz(0);
+    const bool activeFast = externalIsFast(active);
+
+    auto better = [&](const VideoMode &a, uint32_t aHz, const VideoMode &b, uint32_t bHz) {
+        const bool aNative = a.hdisplay == active.hdisplay && a.vdisplay == active.vdisplay;
+        const bool bNative = b.hdisplay == active.hdisplay && b.vdisplay == active.vdisplay;
+        if (aNative != bNative) return aNative;
+        const uint64_t aArea = uint64_t(a.hdisplay) * a.vdisplay;
+        const uint64_t bArea = uint64_t(b.hdisplay) * b.vdisplay;
+        if (aArea != bArea) return aArea > bArea;
+        if (a.hdisplay != b.hdisplay) return a.hdisplay > b.hdisplay;
+        return aHz > bHz;
+    };
+
+    /* Maintain sorted top-(kMaxModes-1) directly so late Block 2/3 DisplayID modes are never evicted. */
+    static constexpr uint32_t kPoolMax = kMaxModes - 1u;
+    VideoMode pool[kPoolMax]{};
+    uint32_t poolHz[kPoolMax]{};
+    uint32_t poolCount = 0u;
+    forEachEdidMode(edid, length, [&](const VideoMode &raw) {
+        VideoMode cand = raw;
+        /* Rely on 2-LM hardware limits (kExternalMaxWidth=5120, kExternalMaxHeight=2560) in externalModeFits()
+         * rather than clamping to active.hdisplay/vdisplay so ultrawide EDID modes like 5120x1440@90/60 are exposed. */
+        if (!externalModeFits(cand, mbps, lanes) || !fitFastMode(cand)) return;
+        if (externalIsFast(cand) && !activeFast) return;
+        const uint32_t candHz = (modeMilliHz(cand) + 500u) / 1000u;
+        if (candHz < 24u || candHz > 240u) return;
+        /* Allow modes within either active pixel clock (e.g. 1080p@120 when active is 4K@60) or active refresh
+         * rate (e.g. 5120x1440@60 at 521.4 MHz when active is 4K@60 CVT-RB2 at 515.28 MHz; link/TU/fast caps still apply). */
+        if (cand.pclkKhz > active.pclkKhz && candHz > activeHz) return;
+        const uint32_t bpp = externalBpp(cand.pclkKhz, mbps, lanes);
+        TuParams tu{};
+        if (!bpp || !dpComputeTu(dpSpreadKhz(cand.pclkKhz), bpp, lanes, mbps, tu)) return;
+        uint32_t m1 = 0u, n1 = 0u, m2 = 0u, n2 = 0u;
+        if (!dpPixelMn(rate.vcoDivKhz, cand.pclkKhz, m1, n1) ||
+            !dpPixelMn(rate.vcoDivKhz, cand.pclkKhz / 2u, m2, n2)) return;
+        if (cand.hdisplay == active.hdisplay && cand.vdisplay == active.vdisplay && candHz == activeHz) return;
+        for (uint32_t i = 0u; i < poolCount; ++i) {
+            if (pool[i].hdisplay == cand.hdisplay && pool[i].vdisplay == cand.vdisplay && poolHz[i] == candHz) {
+                if (cand.pclkKhz < pool[i].pclkKhz) pool[i] = cand;
+                return;
+            }
+        }
+        uint32_t pos = poolCount;
+        while (pos > 0u && better(cand, candHz, pool[pos - 1u], poolHz[pos - 1u]))
+            --pos;
+        if (pos >= kPoolMax) return;
+        const uint32_t last = poolCount < kPoolMax ? poolCount : (kPoolMax - 1u);
+        for (uint32_t j = last; j > pos; --j) {
+            pool[j] = pool[j - 1u];
+            poolHz[j] = poolHz[j - 1u];
+        }
+        pool[pos] = cand;
+        poolHz[pos] = candHz;
+        if (poolCount < kPoolMax) ++poolCount;
+    });
+    for (uint32_t i = 0u; i < poolCount && count < kMaxModes; ++i)
+        modes[count++] = pool[i];
 }
 
 struct ExternalIdentity {
@@ -2060,10 +2403,29 @@ static inline bool dpuExternalSourceFits(uint64_t width, uint64_t height, uint32
            width <= 2ull * targetWidth && height <= 2ull * targetHeight;
 }
 
-/* The dual fetch has no headroom left to scale down while a fast mode is on. */
-static inline bool dpuFastSourceFits(uint64_t width, uint64_t height, uint32_t targetWidth, uint32_t targetHeight)
+/* Dual-fetch QSEED3 downscale budget on fast modes (2-LM wide bus, empirically verified 1140 MHz ceiling).
+ * When pclkKhz == 0 (legacy/unknown), fall back to strict no-downscale. */
+static constexpr uint64_t kFastDownscaleMaxWideKhz = kExternalFastPclkKhz;
+static inline bool dpuFastSourceFits(uint64_t width, uint64_t height, uint32_t targetWidth, uint32_t targetHeight,
+                                     uint32_t pclkKhz = 0u)
 {
-    return width <= targetWidth && height <= targetHeight;
+    if (width <= targetWidth && height <= targetHeight)
+        return true;
+    if (!pclkKhz || !targetWidth || !targetHeight)
+        return false;
+    return width  <= (kFastDownscaleMaxWideKhz * uint64_t(targetWidth))  / pclkKhz &&
+           height <= (kFastDownscaleMaxWideKhz * uint64_t(targetHeight)) / pclkKhz;
+}
+
+static inline uint32_t dpuFastMaxSrcWidth(uint32_t activeWidth, uint32_t maxTimingWidth, uint32_t pclkKhz)
+{
+    uint32_t cap = maxTimingWidth > activeWidth ? maxTimingWidth : activeWidth;
+    if (cap > kExternalMaxSrcWidth) cap = kExternalMaxSrcWidth;
+    if (!pclkKhz || !activeWidth) return activeWidth;
+    const uint64_t bwLimit = (kFastDownscaleMaxWideKhz * uint64_t(activeWidth)) / pclkKhz;
+    uint32_t safe = bwLimit > kExternalMaxSrcWidth ? kExternalMaxSrcWidth : static_cast<uint32_t>(bwLimit);
+    if (safe < activeWidth) safe = activeWidth;
+    return cap < safe ? cap : safe;
 }
 
 static inline bool dpuExternalGeometry(volatile uint32_t *mdp, uint32_t opts, uint32_t width, uint32_t height,
@@ -2308,7 +2670,8 @@ static inline void dpuMirrorEnable(volatile uint32_t *mdp, volatile uint32_t *vb
     W(I + kIntfTimingEn, 1u);
 }
 
-static inline void dpuRetiming(volatile uint32_t *mdp, const VideoMode &mode, const DpHardware &hw)
+static inline void dpuRetiming(volatile uint32_t *mdp, const VideoMode &mode, const DpHardware &hw,
+                               uint32_t extraFlush = 0u)
 {
     const DpuIntfRegs timing = dpuIntfRegsFor(mode, true);
     volatile uint32_t *intf = mdp + hw.intfBase() / 4u;
@@ -2329,7 +2692,7 @@ static inline void dpuRetiming(volatile uint32_t *mdp, const VideoMode &mode, co
     intf[0x180u / 4u] = 0x81000101u;
     mdp[(kMdpCtl1 + kCtlIntfFlush) / 4u] = hw.intfMask();
     mdp[(kMdpCtl1 + kCtlPeriphFlush) / 4u] = hw.intfMask();
-    mdp[(kMdpCtl1 + kCtlFlush) / 4u] = kCtlFlushIntf | kCtlFlushPeriph;
+    mdp[(kMdpCtl1 + kCtlFlush) / 4u] = kCtlFlushIntf | kCtlFlushPeriph | extraFlush;
     intf[kIntfTimingEn / 4u] = 1u;
 }
 
@@ -2418,6 +2781,8 @@ static constexpr uint32_t kSharedComFields[] = {
 };
 struct PortRouting {
     bool saved = false;
+    bool comboUsb3 = false;
+    bool flipped = false;
     uint32_t common[sizeof(kSharedComFields) / sizeof(uint32_t)] = {};
     uint32_t tx[2][sizeof(kQmpV6N4DpTx) / sizeof(RegVal) + sizeof(kSharedTxFields) / sizeof(uint32_t)] = {};
     uint32_t power = 0;
@@ -2438,9 +2803,12 @@ static inline void dpControllerOff(const MmioOps &dp)
     (void)dp.rd32(dp.ctx, kDpAuxCtrl);
 }
 
-static inline void savePortRouting(const MmioOps &io, PortRouting &route)
+static inline void savePortRouting(const MmioOps &io, PortRouting &route,
+                                   bool comboUsb3 = false, bool flipped = false)
 {
     if (route.saved) return;
+    route.comboUsb3 = comboUsb3;
+    route.flipped = flipped;
     uint32_t index = 0;
     for (uint32_t offset : kSharedComFields) route.common[index++] = io.rd32(io.ctx, offset);
     for (uint32_t lane = 0; lane < 2; ++lane) {
@@ -2453,9 +2821,32 @@ static inline void savePortRouting(const MmioOps &io, PortRouting &route)
     route.saved = true;
 }
 
-static inline bool restorePortRouting(const MmioOps &io, PortRouting &route)
+static inline bool restorePortRouting(const MmioOps &io, PortRouting &route, bool fullDetach = false)
 {
     if (!route.saved) return true;
+    if (route.comboUsb3) {
+        const uint32_t mode = io.rd32(io.ctx, kQmpComPhyModeCtrl);
+        if (mode == 0xFFFFFFFFu || (mode & 0x0Fu) != 3u) return false;
+        const uint32_t dpLane = route.flipped ? 0u : 1u; /* TXA when flipped, TXB when normal */
+        const uint32_t base = kQmpDpTxBlocks[dpLane];
+        uint32_t index = 0;
+        for (const auto &field : kQmpV6N4DpTx) io.wr32(io.ctx, base + field.off, route.tx[dpLane][index++] & 0xFFu);
+        for (uint32_t offset : kSharedTxFields) io.wr32(io.ctx, base + offset, route.tx[dpLane][index++] & 0xFFu);
+        io.wr32(io.ctx, kQmpDpPhyOff + kQmpDpPhyPdCtl, route.power & 0xFFu);
+        if (fullDetach) {
+            /* Entire dock detached (no live USB 3.0): resync TYPEC_CTRL to the pre-DP
+             * orientation saved in route.common[0] so QMP and restored st->retimer match. */
+            const uint32_t savedTypec = route.common[0] & 0xFFu;
+            const uint32_t curTypec   = io.rd32(io.ctx, kQmpComTypecCtrl);
+            if ((savedTypec == 0x02u || savedTypec == 0x03u) &&
+                curTypec != 0xFFFFFFFFu && (curTypec & 3u) != (savedTypec & 3u)) {
+                io.wr32(io.ctx, kQmpComTypecCtrl, savedTypec);
+                (void)io.rd32(io.ctx, kQmpComTypecCtrl);
+            }
+        }
+        route.saved = false;
+        return true;
+    }
     if ((io.rd32(io.ctx, kQmpComPhyModeCtrl) & 3u) != 2u) return false;
     io.wr32(io.ctx, kQmpComResetOvrdCtrl, io.rd32(io.ctx, kQmpComResetOvrdCtrl) | 0x3fu);
     (void)io.rd32(io.ctx, kQmpComResetOvrdCtrl);
@@ -2476,32 +2867,67 @@ static inline bool qmpComInitDp(const MmioOps &io, uint8_t orientation, bool com
 {
     if (!io.rd32 || !io.wr32) return false;
 
+    const uint32_t wantTypec = (orientation == 1u) ? 0x03u : 0x02u;
     const uint32_t pd = io.rd32(io.ctx, kQmpComPowerDownCtrl);
-    io.wr32(io.ctx, kQmpComPowerDownCtrl, pd | 0x01u);
+
+    if (comboUsb3) {
+        const uint32_t phyMode = io.rd32(io.ctx, kQmpComPhyModeCtrl);
+        const uint32_t typec   = io.rd32(io.ctx, kQmpComTypecCtrl);
+        const uint32_t rstOvrd = io.rd32(io.ctx, kQmpComResetOvrdCtrl);
+        const uint32_t swRst   = io.rd32(io.ctx, kQmpComSwReset);
+        if (pd == 0xFFFFFFFFu || phyMode == 0xFFFFFFFFu || typec == 0xFFFFFFFFu ||
+            rstOvrd == 0xFFFFFFFFu || swRst == 0xFFFFFFFFu) {
+            return false;
+        }
+        const uint32_t modeLow = phyMode & 0x0Fu;
+        if ((modeLow == 3u || modeLow == 1u) && (typec & 3u) == wantTypec &&
+            (pd & 1u) != 0u && (swRst & 1u) == 0u) {
+            /* Live USB3 or USB3+DP on matching orientation: never assert
+             * RESET_OVRD_CTRL=0x3F or touch SW_RESET / USB3 reset bits. */
+            if (modeLow != 3u) {
+                io.wr32(io.ctx, kQmpComPhyModeCtrl, 0x03u);
+                (void)io.rd32(io.ctx, kQmpComPhyModeCtrl);
+            }
+            if ((rstOvrd & 0x02u) != 0u) {
+                io.wr32(io.ctx, kQmpComResetOvrdCtrl, (rstOvrd & 0xFFu) & ~0x02u);
+                (void)io.rd32(io.ctx, kQmpComResetOvrdCtrl);
+            }
+            const uint32_t swi = io.rd32(io.ctx, kQmpComSwiCtrl);
+            if ((swi & 0x03u) != 0u) {
+                io.wr32(io.ctx, kQmpComSwiCtrl, (swi & 0xFFu) & ~0x03u);
+                (void)io.rd32(io.ctx, kQmpComSwiCtrl);
+            }
+            return true;
+        }
+    }
+
+    io.wr32(io.ctx, kQmpComPowerDownCtrl, (pd & 0xFFu) | 0x01u);
     (void)io.rd32(io.ctx, kQmpComPowerDownCtrl);
 
     const uint32_t rstOvrd = io.rd32(io.ctx, kQmpComResetOvrdCtrl);
-    io.wr32(io.ctx, kQmpComResetOvrdCtrl, rstOvrd | 0x3Fu);
+    io.wr32(io.ctx, kQmpComResetOvrdCtrl, (rstOvrd & 0xFFu) | 0x3Fu);
     (void)io.rd32(io.ctx, kQmpComResetOvrdCtrl);
 
-    io.wr32(io.ctx, kQmpComTypecCtrl, (orientation == 1u) ? 0x03u : 0x02u);
+    io.wr32(io.ctx, kQmpComTypecCtrl, wantTypec);
 
     if (comboUsb3) {
         io.wr32(io.ctx, kQmpComPhyModeCtrl, 0x03u);
+        /* Clear all three *_RST_MUX override bits (0x2A -> steady-state 0x15)
+         * so USB4_RST_MUX is never left latched at 0x30 (which breaks orientation checks). */
         const uint32_t r = io.rd32(io.ctx, kQmpComResetOvrdCtrl);
-        io.wr32(io.ctx, kQmpComResetOvrdCtrl, r & ~0x0Fu);
+        io.wr32(io.ctx, kQmpComResetOvrdCtrl, (r & 0xFFu) & ~0x2Au);
     } else {
         io.wr32(io.ctx, kQmpComPhyModeCtrl, 0x02u);
         const uint32_t r = io.rd32(io.ctx, kQmpComResetOvrdCtrl);
-        io.wr32(io.ctx, kQmpComResetOvrdCtrl, r & ~0x03u);
+        io.wr32(io.ctx, kQmpComResetOvrdCtrl, (r & 0xFFu) & ~0x03u);
     }
 
     const uint32_t swi = io.rd32(io.ctx, kQmpComSwiCtrl);
-    io.wr32(io.ctx, kQmpComSwiCtrl, swi & ~0x03u);
+    io.wr32(io.ctx, kQmpComSwiCtrl, (swi & 0xFFu) & ~0x03u);
     (void)io.rd32(io.ctx, kQmpComSwiCtrl);
 
     const uint32_t swRst = io.rd32(io.ctx, kQmpComSwReset);
-    io.wr32(io.ctx, kQmpComSwReset, swRst & ~0x01u);
+    io.wr32(io.ctx, kQmpComSwReset, (swRst & 0xFFu) & ~0x01u);
     (void)io.rd32(io.ctx, kQmpComSwReset);
     return true;
 }
@@ -2521,7 +2947,7 @@ struct Dp0State {
     /* 5.41: state carried from ctrl=3 to ctrl=4..6 */
     bool     auxReady = false;
     uint8_t  caps[16] = {};
-    uint8_t  edid[256] = {};
+    uint8_t  edid[kMaxEdidBlocks * 128u] = {};
     uint32_t edidLen = 0u;
     EdidSummary edidSum{};
     bool     linkTrained = false;
@@ -2869,9 +3295,9 @@ static inline int ctrlDiagLocked(Dp0State *st, const PanPortInfo &p0)
     return (dRc != 0 && d.gatedOff) ? dRc : 0;
 }
 
-static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readOnly, bool restore = false)
+static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readOnly, bool restore = false, uint8_t qmpComboOri = 0xFFu)
 {
-    if (!readOnly && p0.valid && p0.mux >= 3u) {
+    if (!readOnly && p0.valid && p0.mux >= 4u) {
         snprintf(st->status, sizeof(st->status), "ps8830 err=usb4_busy");
         return EBUSY;
     }
@@ -2917,37 +3343,39 @@ static inline int ctrlPs8830Impl(Dp0State *st, const PanPortInfo &p0, bool readO
         return (r0 != 0) ? EIO : 0;
     }
 
-    if (restore && !(p0.valid && p0.mux == 1u)) {
-        memcpy(target, st->retimer, sizeof(target));
+    if (restore) {
+        if (!ps8830SelectRestoreTarget(p0, st->retimer, target, qmpComboOri)) {
+            mI2c4->release();
+            return EBUSY;
+        }
     } else {
         if (!ps8830Encode(p0.orientation, p0.mux, p0.pinAssign, p0.svid, p0.hpd, target)) {
             mI2c4->release();
             return EBUSY;
         }
-        if (!restore && r0 == 0 && desktopPort(p0) && !st->retimerSaved) {
+        if (r0 == 0 && desktopPort(p0) && !st->retimerSaved) {
             memcpy(st->retimer, before, sizeof(before));
             st->retimerSaved = true;
         }
     }
-    int wrc = 0, r1 = 0;
+    int wrc = 0, r1 = 0, prc = EIO;
+    bool stickyUsb3 = false;
+    bool armedRetimer = false;
     if (r0 == 0) {
-        for (uint32_t r = 0; r < 3u && wrc == 0; ++r) {
-            uint8_t pkt[2] = { static_cast<uint8_t>(r), target[r] };
-            wrc = geniI2cXfer(io, kPs8830I2cAddr, pkt, 2u, nullptr, 0u);
-        }
-        if (wrc == 0) {
-            if (!restore && desktopPort(p0)) st->retimerUsedForDp[st->portIndex] = true;
-            IOSleep(30u);
-            r1 = geniI2cXfer(io, kPs8830I2cAddr, &regIdx, 1u, after, 3u);
-        }
+        const bool targetIs4LaneDp = ((target[0] & 0x21u) == 0x01u && target[1] == 0x87u && target[2] == 0x00u);
+        const bool allowSticky = targetIs4LaneDp && (restore || desktopPort(p0));
+        prc = ps8830Program(io, before, target, allowSticky, after, wrc, r1, stickyUsb3, armedRetimer,
+                            [](uint32_t ms) { IOSleep(ms); });
+        if (armedRetimer && !restore && desktopPort(p0))
+            st->retimerUsedForDp[st->portIndex] = true;
     }
     mI2c4->release();
     snprintf(st->status, sizeof(st->status),
-             "ps8830 port=%u fw=0x%x st=0x%x ios=0x%x r0=%d w=%d r1=%d before=%02x.%02x.%02x target=%02x.%02x.%02x after=%02x.%02x.%02x pan=(o=%u,m=%u,pin=%u)",
+             "ps8830 port=%u fw=0x%x st=0x%x ios=0x%x r0=%d w=%d r1=%d before=%02x.%02x.%02x target=%02x.%02x.%02x after=%02x.%02x.%02x sticky=%d pan=(o=%u,m=%u,pin=%u)",
              st->portIndex, i2cFw, i2cSt, i2cIos, r0, wrc, r1, before[0], before[1], before[2],
              target[0], target[1], target[2], after[0], after[1], after[2],
-             p0.orientation, p0.mux, p0.pinAssign);
-    return (r0 != 0 || wrc != 0 || r1 != 0 || memcmp(after, target, sizeof(target)) != 0) ? EIO : 0;
+             stickyUsb3 ? 1 : 0, p0.orientation, p0.mux, p0.pinAssign);
+    return (r0 != 0 || prc != 0) ? EIO : 0;
 }
 
 /* Must run before the PHY leaves DP mode: the link and pixel clocks come from it. */
@@ -2986,7 +3414,16 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
     st->edidLen = 0;
     st->edidSum = {};
     st->linkMbps = st->linkLanes = 0;
-    const bool other = port.valid && port.mux >= 3u; /* USB4 waits for this release, so the PHY is still ours to restore */
+    const bool other = port.valid && port.mux >= 4u; /* USB4 waits for this release, so the PHY is still ours to restore */
+    const bool fullDetach = !port.valid || port.mux == 0u;
+    uint8_t qmpComboOri = 0xFFu;
+    if (st->route.saved && st->route.comboUsb3) {
+        const uint32_t savedTypec = st->route.common[0] & 0xFFu;
+        if (fullDetach && (savedTypec == 0x02u || savedTypec == 0x03u))
+            qmpComboOri = static_cast<uint8_t>(savedTypec & 1u);
+        else
+            qmpComboOri = st->route.flipped ? 1u : 0u;
+    }
     if (st->route.saved) quiesceDpLocked(st);
     if (st->route.saved) {
         volatile uint8_t *gcc = nullptr, *phy = nullptr;
@@ -3005,7 +3442,7 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         if (!mapping) return ENOMEM;
         KernMmioCtx context{phy};
         MmioOps io{&context, kernRd32, kernWr32, kernDelayUs};
-        const bool restored = restorePortRouting(io, st->route);
+        const bool restored = restorePortRouting(io, st->route, fullDetach);
         mapping->release();
         if (!restored && !other) {
             snprintf(st->status, sizeof(st->status), "mirror off, PHY mode changed");
@@ -3019,7 +3456,7 @@ static inline int releasePortLocked(Dp0State *st, const PanPortInfo &port)
         return 0;
     }
     if (st->retimerSaved) {
-        const int error = ctrlPs8830Impl(st, port, false, true);
+        const int error = ctrlPs8830Impl(st, port, false, true, qmpComboOri);
         if (error) return error;
         st->retimerSaved = false;
     }
@@ -3032,7 +3469,7 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     st->auxReady = st->linkTrained = st->streamReady = st->desktopPrepared = false;
     st->edidLen = 0;
     st->edidSum = {};
-    if (!p0.valid || !p0.hpd || p0.mux != 2u || p0.svid != 0xff01u) {
+    if (!desktopPort(p0)) {
         snprintf(st->status, sizeof(st->status), "ctrl=3 err=no_dp_hpd");
         return ENODEV;
     }
@@ -3105,13 +3542,27 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     const uint32_t dpVer         = mmioRd32(dp0, kDpAhbHwVer);
     const uint32_t comModeBefore = mmioRd32(phy0, kQmpComPhyModeCtrl);
     const uint32_t phyPdBefore   = mmioRd32(phy0, kQmpDpPhyOff + 0x18u);
+    if (comModeBefore == 0xFFFFFFFFu) {
+        mDp0->release();
+        mPhy0->release();
+        snprintf(st->status, sizeof(st->status), "ctrl=3 err=phy_unclocked");
+        return EIO;
+    }
 
     KernMmioCtx pc{phy0};
     MmioOps pio{&pc, kernRd32, kernWr32, kernDelayUs};
     const uint8_t orient   = p0.valid ? p0.orientation : 0u;
-    const bool comboUsb3   = (p0.pinAssign == 4u || p0.pinAssign == 6u);
-    if (desktopPort(p0)) savePortRouting(pio, st->route);
-    (void)qmpComInitDp(pio, orient, comboUsb3);
+    const bool flipped     = (orient == 1u);
+    const bool comboUsb3   = isComboDpPort(p0);
+    const bool hadSavedRoute = st->route.saved;
+    if (desktopPort(p0)) savePortRouting(pio, st->route, comboUsb3, flipped);
+    if (!qmpComInitDp(pio, orient, comboUsb3)) {
+        if (!hadSavedRoute) st->route.saved = false;
+        mDp0->release();
+        mPhy0->release();
+        snprintf(st->status, sizeof(st->status), "ctrl=3 err=qmp_com_init");
+        return EIO;
+    }
     IODelay(50u);
     qmpPhy0InitDpAux(phy0);
     IODelay(100u);
@@ -3137,13 +3588,56 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
     }
     if (!dpcdRc && !validSinkCaps(dpcd)) dpcdRc = -5;
 
-    uint8_t edid[128] = {};
-    uint32_t edidIntr = 0u, edidFailPos = 0u;
-    const int edidRc = dpAuxReadEdidBlock(dio, 0u, edid, &edidIntr, &edidFailPos);
-    uint8_t edid1[128] = {};
-    int edid1Rc = -1;
-    if (edidRc == 0 && edid[126] != 0u)
-        edid1Rc = dpAuxReadEdidBlock(dio, 1u, edid1, nullptr, nullptr);
+    uint8_t allEdid[kMaxEdidBlocks * 128u] = {};
+    uint32_t edidIntr = 0u, edidFailPos = 0u, edidChunk = 16u;
+    const uint64_t edidStart = mach_absolute_time();
+    auto edidExpired = [&]() {
+        uint64_t ns = 0u;
+        absolutetime_to_nanoseconds(mach_absolute_time() - edidStart, &ns);
+        return ns >= 6000000000ULL; /* Hard 6 s cap well inside x1e-dp0d's 20 s hardware watchdog */
+    };
+    int edidRc = -1;
+    for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+        if (attempt) {
+            if (edidExpired()) break;
+            IOSleep(5);
+        }
+        edidRc = dpAuxReadEdidBlock(dio, 0u, allEdid, &edidIntr, &edidFailPos, &edidChunk);
+        if (edidRc == 0 && edidBlockSumOk(allEdid)) break;
+        if (edidRc == -6) break;
+    }
+    uint32_t readBlocks = (edidRc == 0) ? 1u : 0u;
+    int lastExtRc = 0;
+    EdidSummary es{};
+    const bool edidOk = (edidRc == 0) && parseEdidBlock0(allEdid, es);
+    if (edidOk && allEdid[126] != 0u) {
+        static const uint8_t kEdidHdr[8] = {0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u};
+        const uint32_t wantExt = allEdid[126] < (kMaxEdidBlocks - 1u) ? allEdid[126] : (kMaxEdidBlocks - 1u);
+        for (uint32_t blk = 1u; blk <= wantExt; ++blk) {
+            if (edidExpired()) { lastExtRc = -110; break; }
+            uint8_t blkBuf[128] = {};
+            int brc = -1;
+            for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
+                if (attempt) {
+                    if (edidExpired()) break;
+                    IOSleep(5);
+                }
+                brc = dpAuxReadEdidBlock(dio, static_cast<uint8_t>(blk), blkBuf, nullptr, nullptr, &edidChunk);
+                if (brc == 0 && edidBlockSumOk(blkBuf)) break;
+                if (brc == -6) break;
+            }
+            const bool isDupBase = (brc == 0) &&
+                (memcmp(blkBuf, kEdidHdr, sizeof(kEdidHdr)) == 0 || memcmp(blkBuf, allEdid, 128u) == 0);
+            if (brc == 0 && !isDupBase && edidBlockSumOk(blkBuf)) {
+                memcpy(allEdid + blk * 128u, blkBuf, 128u);
+                readBlocks = blk + 1u;
+                lastExtRc = 0;
+            } else {
+                lastExtRc = isDupBase ? -6 : ((brc == 0) ? -74 : brc);
+                break;
+            }
+        }
+    }
     const uint32_t auxSt = mmioRd32(dp0, kDpPhyAuxIntrStatus);
     const ReceiverFeatures features = dpcdRc == 0 && edidRc == 0 ? readReceiverFeatures(dio, dpcd) : ReceiverFeatures{};
     mDp0->release();
@@ -3164,24 +3658,21 @@ static inline int ctrlDp0AuxEdidLocked(Dp0State *st, const PanPortInfo &p0)
                   q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
         }
     };
-    if (edidRc == 0) dumpBlock(0u, edid);
-    if (edid1Rc == 0) dumpBlock(1u, edid1);
+    for (uint32_t blk = 0u; blk < readBlocks; ++blk) dumpBlock(blk, allEdid + blk * 128u);
 
-    EdidSummary es{};
-    const bool edidOk = (edidRc == 0) && parseEdidBlock0(edid, es);
     st->auxReady = (dpcdRc == 0 && edidOk);
     if (dpcdRc == 0) memcpy(st->caps, dpcd, sizeof(st->caps));
-    if (edidRc == 0) {
-        memcpy(st->edid, edid, 128u);
-        st->edidLen = 128u;
-        if (edid1Rc == 0) { memcpy(st->edid + 128u, edid1, 128u); st->edidLen = 256u; }
+    if (readBlocks > 0u) {
+        memcpy(st->edid, allEdid, readBlocks * 128u);
+        st->edidLen = readBlocks * 128u;
     }
     if (edidOk) st->edidSum = es;
+    const uint32_t extRead = readBlocks > 0u ? (readBlocks - 1u) : 0u;
     snprintf(st->status, sizeof(st->status),
-             "dp%u ver=0x%x com=0x%x->0x%x phyPd=0x%x->0x%x dpcdRc=%d(intr=0x%x) dpcd=%02x.%02x.%02x.%02x edidRc=%d(intr=0x%x,pos=%u,phyAux=0x%x) ext=%u/%d ok=%d mfg=%s prod=0x%04x name='%s' %ux%u@%u.%03uHz pclk=%ukHz",
+             "dp%u ver=0x%x com=0x%x->0x%x phyPd=0x%x->0x%x dpcdRc=%d(intr=0x%x) dpcd=%02x.%02x.%02x.%02x edidRc=%d(intr=0x%x,pos=%u,phyAux=0x%x) ext=%u/%u(rc=%d) ok=%d mfg=%s prod=0x%04x name='%s' %ux%u@%u.%03uHz pclk=%ukHz",
              st->portIndex, dpVer, comModeBefore, comModeAfter, phyPdBefore, phyPdAfter,
              dpcdRc, dpcdIntr, dpcd[0], dpcd[1], dpcd[2], dpcd[3],
-             edidRc, edidIntr, edidFailPos, auxSt, edid[126], edid1Rc,
+             edidRc, edidIntr, edidFailPos, auxSt, allEdid[126], extRead, lastExtRc,
              edidOk ? 1 : 0, es.mfg, es.product, es.monitorName,
              es.hActive, es.vActive, es.refreshMilliHz / 1000u, es.refreshMilliHz % 1000u,
              es.pixelClkKhz);
@@ -3224,9 +3715,9 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
         snprintf(st->status, sizeof(st->status), "ctrl=lt err=need_ctrl3 (run ctrl=2 then ctrl=3 first)");
         return EINVAL;
     }
-    if (!p0.valid || !p0.hpd || p0.mux != 2u || p0.svid != 0xFF01u) {
-        snprintf(st->status, sizeof(st->status), "ctrl=lt err=not_dp_alt p0=(v=%d,m=%u,svid=0x%x)",
-                 p0.valid ? 1 : 0, p0.mux, p0.svid);
+    if (!desktopPort(p0)) {
+        snprintf(st->status, sizeof(st->status), "ctrl=lt err=not_dp_alt p0=(v=%d,m=%u,pin=%u,svid=0x%x)",
+                 p0.valid ? 1 : 0, p0.mux, p0.pinAssign, p0.svid);
         return EINVAL;
     }
     volatile uint8_t *gcc = nullptr, *dispcc = nullptr, *phy0 = nullptr, *dp0 = nullptr;
@@ -3285,18 +3776,19 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
     uint16_t mbps = wantMbps;
     if (sinkMaxBw < 0x14u && mbps > 2700u) mbps = 2700u;
     if (sinkMaxBw < 0x0Au && mbps > 1620u) mbps = 1620u;
-    const uint8_t pinLanes = (p0.pinAssign == 4u || p0.pinAssign == 6u) ? 2u : 4u;
+    const bool comboUsb3 = isComboDpPort(p0);
+    const uint8_t pinLanes = comboUsb3 ? 2u : 4u;
     uint8_t lanes = caps[2] & 0x1Fu;
     if (lanes == 0u || lanes > pinLanes) lanes = pinLanes;
     if (rep.count && (rep.raw[4] & 0x1Fu) && lanes > (rep.raw[4] & 0x1Fu)) lanes = rep.raw[4] & 0x1Fu;
     if (lanes == 3u) lanes = 2u;
-    if (askFast && sinkMaxBw >= 0x1Eu && lanes == 4u && (caps[3] & 0x80u) &&
+    if (askFast && sinkMaxBw >= 0x1Eu && (lanes == 4u || lanes == 2u) && (caps[3] & 0x80u) &&
         externalWantsHbr3(st->edid, st->edidLen, lanes) && raiseDisplayRails()) mbps = 8100u;
     DpRate r{};
     (void)dpRateFor(mbps, r);
     const bool flipped = (p0.orientation == 1u);
 
-    const PhyBringUp pb = qmpDpPhyPowerOn(pio, r, lanes, flipped);
+    const PhyBringUp pb = qmpDpPhyPowerOn(pio, r, lanes, flipped, comboUsb3);
     if (pb.err != kPhyErrNone) {
         unmapAll();
         if (mbps == 8100u) st->failFast();
@@ -3335,7 +3827,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
 
     LinkTrainResult lt{};
     if (linkRcgOk && (cLink & kClkOffBit) == 0u) {
-        lt = dpLinkTrain(dio, pio, r, lanes, caps, rep.count);
+        lt = dpLinkTrain(dio, pio, r, lanes, caps, rep.count, comboUsb3, flipped);
         if (lt.rc != 0 && rep.count) {
             /* Repeater refused: let it follow the sink's training on its own, as before. */
             IOLog("X1EDp%u: segment training failed rc=%d stage=%u seg=%u/%u aux=%d/0x%x st=%02x.%02x.%02x.%02x.%02x\n",
@@ -3343,7 +3835,7 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
                   lt.status[0], lt.status[1], lt.status[2], lt.status[4], lt.status[5]);
             uint8_t mode = kLttprTransparent;
             (void)dpcdW(dio, kLttprMode, &mode, 1u);
-            lt = dpLinkTrain(dio, pio, r, lanes, caps);
+            lt = dpLinkTrain(dio, pio, r, lanes, caps, 0u, comboUsb3, flipped);
         }
     }
     else lt.rc = -19;
@@ -3367,6 +3859,97 @@ static inline int ctrlDp0LinkTrainLocked(Dp0State *st, const PanPortInfo &p0, ui
              cLink, cIntf, cPix, ml, cfg, pwrRc, caps[0], caps[1], caps[2], caps[3], caps[14], lt.auxRc, lt.auxIntr,
              lt.repeaters, lt.segment, rep.rc, rep.raw[0], rep.raw[1], rep.raw[2], rep.raw[3], rep.raw[4]);
     return st->linkTrained ? 0 : EIO;
+}
+
+/* Program DP0 MSA/MVID/NVID/TU for an explicit desktop VideoMode (used by live mode switching). */
+static inline int ctrlDp0ModeLocked(Dp0State *st, const VideoMode &target)
+{
+    st->desktopPrepared = st->streamReady = false;
+    if (!st->linkTrained) {
+        snprintf(st->status, sizeof(st->status), "desktop err=need_link");
+        return EINVAL;
+    }
+    VideoMode vm = target;
+    DpRate rate{};
+    uint32_t pixelNumerator = 0u, pixelDenominator = 0u;
+    if (!externalModeFits(vm, st->linkMbps, st->linkLanes) || !fitFastMode(vm) ||
+        !dpRateFor(st->linkMbps, rate) ||
+        !dpPixelMn(rate.vcoDivKhz, vm.pclkKhz, pixelNumerator, pixelDenominator)) {
+        snprintf(st->status, sizeof(st->status), "desktop err=bad_mode %ux%u pclk=%u link=%ux%u",
+                 target.hdisplay, target.vdisplay, target.pclkKhz, st->linkMbps, st->linkLanes);
+        return EINVAL;
+    }
+    volatile uint8_t *dispcc = nullptr, *dp0 = nullptr;
+    IOMemoryMap *mDisp = mapPhys(kDispCcPhysBase, kDispCcPhysSize, &dispcc);
+    const DpHardware &hw = st->hardware();
+    IOMemoryMap *mDp0 = mapPhys(hw.dpBase, kDpPhysSize, &dp0);
+    if (!mDisp || !mDp0) {
+        if (mDp0) mDp0->release();
+        if (mDisp) mDisp->release();
+        return ENOMEM;
+    }
+    const uint32_t cPix = mmioRd32(dispcc, hw.pixelCbcr);
+    const uint32_t cLink = mmioRd32(dispcc, hw.linkCbcr);
+    KernMmioCtx clockCtx{dispcc};
+    MmioOps clockIo{&clockCtx, kernRd32, kernWr32, kernDelayUs};
+    if (externalIsFast(vm)) {
+        MdpClock before{};
+        bool changed = false;
+        const bool raised = raiseMdpClock(clockIo, before, changed);
+        if (changed && !st->mdpRaised) { st->mdpSaved = before; st->mdpRaised = true; }
+        if (!raised) {
+            const MdpClock now = readMdpClock(clockIo);
+            mDisp->release();
+            mDp0->release();
+            st->failFast();
+            snprintf(st->status, sizeof(st->status), "desktop err=mdp_clock cfg=0x%x l=0x%x alpha=0x%x mode=0x%x op=0x%x",
+                     now.cfg, now.l, now.alpha, now.mode, now.opmode);
+            return EIO;
+        }
+    }
+    const uint32_t mdpKhz = readMdpClock(clockIo).khz();
+    mDisp->release();
+    if ((cPix & kClkOffBit) || (cLink & kClkOffBit)) {
+        mDp0->release();
+        st->linkTrained = false;
+        snprintf(st->status, sizeof(st->status), "desktop err=clk_off pix=0x%x link=0x%x", cPix, cLink);
+        return EIO;
+    }
+    const uint32_t bpp = externalBpp(vm.pclkKhz, st->linkMbps, st->linkLanes);
+    const MsaRegs msa = dpMsaRegs(vm, bpp);
+    uint32_t mvid = 0u, nvid = 0u;
+    dpMvidNvid(st->linkMbps, pixelNumerator, pixelDenominator, mvid, nvid);
+    TuParams tu{};
+    if (!bpp || !dpComputeTu(dpSpreadKhz(vm.pclkKhz), bpp, st->linkLanes, st->linkMbps, tu)) {
+        mDp0->release();
+        snprintf(st->status, sizeof(st->status), "desktop err=tu (bandwidth)");
+        return EINVAL;
+    }
+    const uint32_t P = kDpP0Off;
+    mmioWr32(dp0, kDpStateCtrl, 0u);
+    mmioWr32(dp0, P + kDpP0TimingEngineEn, 0u);
+    uint32_t cfg = mmioRd32(dp0, kDpConfigurationCtrl) & ~0x1B80u;
+    if (bpp != 18u) cfg |= (1u << 8);
+    mmioWr32(dp0, kDpConfigurationCtrl, cfg);
+    mmioWr32(dp0, kDpTotalHorVer, msa.total);
+    mmioWr32(dp0, kDpStartHorVer, msa.start);
+    mmioWr32(dp0, kDpSyncWidthPolarity, msa.syncPol);
+    mmioWr32(dp0, kDpActiveHorVer, msa.active);
+    mmioWr32(dp0, kDpMisc1Misc0, msa.misc);
+    mmioWr32(dp0, kDpSoftwareMvid, mvid);
+    mmioWr32(dp0, kDpSoftwareNvid, nvid);
+    mmioWr32(dp0, kDpValidBoundary, tu.regValid);
+    mmioWr32(dp0, kDpTu, tu.regTu);
+    mmioWr32(dp0, kDpValidBoundary2, tu.regValid2);
+    mmioWr32(dp0, P + kDpP0BistEnable, 0u);
+    mmioWr32(dp0, P + kDpP0TpgMainControl, 0u);
+    mDp0->release();
+    st->desktopPrepared = true;
+    st->mode = vm;
+    st->bpp = bpp;
+    snprintf(st->status, sizeof(st->status), "desktop prepared %ux%u@%u.%03u pclk=%u bpp=%u mdp=%u mvid=%u nvid=%u",
+             vm.hdisplay, vm.vdisplay, modeMilliHz(vm) / 1000u, modeMilliHz(vm) % 1000u, vm.pclkKhz, bpp, mdpKhz, mvid, nvid);
+    return 0;
 }
 
 /* ctrl=7: DP0 video stream with the P0 test pattern generator (no DPU).
