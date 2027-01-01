@@ -1,0 +1,33 @@
+From: X1E macOS Port <x1e@local>
+Subject: [PATCH 0053] osfmk/vm: check pmap_is_modified() in vm_object_page_op()
+
+When a MAP_SHARED file mapping is dirtied via a write fault, vm_fault_enter()
+sets vmp_wpmapped and records PHYS_MODIFIED in the pmap without setting
+vmp_dirty.  When bsd/vfs/vfs_cluster.c switches from the fixed cluster table
+(MAX_CLUSTERS=4 * 1 MiB = 4 MiB) to the sparse cluster map in
+sparse_cluster_switch(), it queries each page's dirty state via ubc_page_op()
+-> memory_object_page_op() -> vm_object_page_op().
+
+Because vm_object_page_op() only checked dst_page->vmp_dirty and omitted
+(dst_page->vmp_wpmapped && pmap_is_modified(VM_PAGE_GET_PHYS_PAGE(dst_page)))
+(unlike other dirty checks in vm_object.c), still-mapped dirty pages returned
+UPL_POP_DIRTY == 0 and up to 4 MiB of dirty pages were silently dropped from
+the sparse cluster map, leaving unallocated zero blocks even after munmap(),
+fsync(), F_FULLFSYNC, and close().
+
+Check pmap_is_modified() for vmp_wpmapped pages under the already-held
+vm_object_lock(object), without mutating vmp_dirty accounting state.
+
+--- a/osfmk/vm/vm_object.c
++++ b/osfmk/vm/vm_object.c
+@@ -7352,7 +7352,9 @@ vm_object_page_op(
+ 			/* Get the condition of flags before requested ops */
+ 			/* are undertaken */
+ 
+-			if (dst_page->vmp_dirty) {
++			if (dst_page->vmp_dirty ||
++			    (dst_page->vmp_wpmapped &&
++			     pmap_is_modified(VM_PAGE_GET_PHYS_PAGE(dst_page)))) {
+ 				*flags |= UPL_POP_DIRTY;
+ 			}
+ 			if (dst_page->vmp_free_when_done) {
