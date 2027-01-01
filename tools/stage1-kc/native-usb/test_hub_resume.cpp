@@ -53,6 +53,34 @@ int main(){
   p.loc++;X1EHubResume::wake(&p);p.loc--;assert(h.writes==0);
   h.stuck=true;h.calls=0;X1EHubResume::wake(&p);assert(h.calls==6&&h.writes==1);
   X1EHubResume::wake(nullptr);X1EHubResume::wake(&d);
+
+  // Multi-tier cascaded hubs (tiers 1..5, matching 3-tier USB 2.0 & 2-tier USB 3.1 cascaded docks).
+  const uint32_t rootBase = ss ? 0x01200000u : 0x01100000u;
+  const uint32_t tierHubs[5] = {
+      rootBase,
+      rootBase | 0x00030000u,
+      rootBase | 0x00032000u,
+      rootBase | 0x00032100u,
+      rootBase | 0x00032150u,
+  };
+  const int tierShifts[5] = {16, 12, 8, 4, 0};
+  for (unsigned t = 0; t < 5; ++t) {
+   assert(X1EHubResume::child(tierHubs[t], tierHubs[t] | (4u << tierShifts[t]), 4u, ss));
+   assert(!X1EHubResume::child(tierHubs[t], tierHubs[t] | (5u << tierShifts[t]), 4u, ss));
+   assert(!X1EHubResume::child(tierHubs[t], tierHubs[t] | (4u << tierShifts[t]), 4u, !ss));
+   h.loc = tierHubs[t]; p.loc = tierHubs[t] | (4u << tierShifts[t]);
+   h.st = ss ? 0x263 : 0x107; h.ch = 0; h.stuck = false; h.calls = h.writes = 0;
+   X1EHubResume::wake(&p);
+   assert(h.writes == 1 && h.calls == 3);
+   tests++;
+  }
+  // Reject tier-6 overflow (no free nibble), sparse gap in hub locationID, bus out of range, port 0/16.
+  assert(!X1EHubResume::child(rootBase | 0x00032154u, rootBase | 0x00032154u, 4u, ss));
+  assert(!X1EHubResume::child(rootBase | 0x00003000u, rootBase | 0x00043000u, 4u, ss));
+  assert(!X1EHubResume::child(0x00100000u, 0x00140000u, 4u, false));
+  assert(!X1EHubResume::child(0x04100000u, 0x04140000u, 4u, false));
+  assert(!X1EHubResume::child(rootBase, rootBase, 0u, ss));
+  assert(!X1EHubResume::child(rootBase, rootBase | 0x00100000u, 16u, ss));
  }
- printf("PASS %u status and change cases, both protocols, timeout/short/unrelated/detached and bounded stuck paths\n",tests);
+ printf("PASS %u status, change, and multi-tier (1..5) hub cases, both protocols, timeout/short/unrelated/detached and bounded stuck paths\n",tests);
 }
