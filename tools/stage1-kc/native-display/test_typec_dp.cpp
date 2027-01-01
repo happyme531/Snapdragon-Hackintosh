@@ -2335,6 +2335,101 @@ int main()
     testClockAndGdscOffsets();
     testQmpComInitDp();
     testPinDComboDp();
+    /* 7. P0 regression: dpControllerOff(linkClocked=false) must NEVER touch DP_LINK 0x400/0x404 */
+    {
+        struct LinkGuardDp {
+            uint32_t regs[0x500u / 4u] = {};
+            uint32_t linkTouched = 0u;
+            uint32_t swResetWrites = 0u;
+            uint32_t auxCtrlWrites = 0u;
+        };
+        LinkGuardDp d{};
+        d.regs[kDpAuxCtrl >> 2] = kDpAuxCtrlEnable;
+        auto rd = [](void *c, uint32_t o) -> uint32_t {
+            auto *s = static_cast<LinkGuardDp *>(c);
+            if (o >= 0x400u && o < 0x500u) s->linkTouched++;
+            return s->regs[o >> 2];
+        };
+        auto wr = [](void *c, uint32_t o, uint32_t v) {
+            auto *s = static_cast<LinkGuardDp *>(c);
+            if (o >= 0x400u && o < 0x500u) s->linkTouched++;
+            if (o == 0x10u) s->swResetWrites++;
+            if (o == kDpAuxCtrl) s->auxCtrlWrites++;
+            s->regs[o >> 2] = v;
+        };
+        MmioOps dio{&d, rd, wr, mockDelayUs};
+        dpControllerOff(dio, /*linkClocked=*/false);
+        assert(d.linkTouched == 0u);
+        assert(d.swResetWrites == 2u);
+        assert((d.regs[kDpAuxCtrl >> 2] & kDpAuxCtrlEnable) == 0u);
+
+        /* When linkClocked=true, 0x404 and 0x400 ARE cleared */
+        d.regs[kDpMainlinkCtrl >> 2] = 0x1u;
+        d.regs[kDpStateCtrl >> 2] = 0x8u;
+        dpControllerOff(dio, /*linkClocked=*/true);
+        assert(d.linkTouched >= 2u);
+        assert(d.regs[kDpStateCtrl >> 2] == 0u && (d.regs[kDpMainlinkCtrl >> 2] & 0x1u) == 0u);
+    }
+
+    /* 8. P0 companion: comboUsb3 restorePortRouting with txTouched=false skips all TX writes */
+    {
+        struct UntouchedTxPhy {
+            uint32_t regs[0x3000u / 4u] = {};
+            uint32_t txWrites = 0u;
+            uint32_t pdWrites = 0u;
+        };
+        UntouchedTxPhy u{};
+        u.regs[kQmpComPhyModeCtrl >> 2] = 0x03u;
+        u.regs[kQmpComTypecCtrl >> 2] = 0x02u;
+        u.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] = 0x00u;
+        auto rd = [](void *c, uint32_t o) -> uint32_t { return static_cast<UntouchedTxPhy *>(c)->regs[o >> 2]; };
+        auto wr = [](void *c, uint32_t o, uint32_t v) {
+            auto *s = static_cast<UntouchedTxPhy *>(c);
+            if ((o >= kQmpTxaOff && o < kQmpTxaOff + 0x200u) || (o >= kQmpTxbOff && o < kQmpTxbOff + 0x200u))
+                s->txWrites++;
+            if (o == kQmpDpPhyOff + kQmpDpPhyPdCtl) s->pdWrites++;
+            s->regs[o >> 2] = v;
+        };
+        MmioOps io{&u, rd, wr, mockDelayUs};
+        PortRouting route{};
+        savePortRouting(io, route, /*comboUsb3=*/true, /*flipped=*/false, /*txTouched=*/false);
+        u.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] = 0x67u; /* AUX init only */
+        assert(restorePortRouting(io, route, /*fullDetach=*/false) && !route.saved);
+        assert(u.txWrites == 0u && u.pdWrites == 1u);
+        assert(u.regs[(kQmpDpPhyOff + kQmpDpPhyPdCtl) >> 2] == 0x00u);
+    }
+
+    /* 9. Fast USB3 orientation alignment helpers */
+    {
+        assert(shouldFastAlignUsb3(unpackPort(packPort(0, 1, 0, 0xff00, false))));
+        assert(shouldFastAlignUsb3(unpackPort(packPort(1, 1, 0, 0xff00, false))));
+        assert(shouldFastAlignUsb3(unpackPort(packPort(0, 3, 4, 0xff01, false))));
+        assert(shouldFastAlignUsb3(unpackPort(packPort(1, 3, 4, 0xff01, true))));
+        assert(!shouldFastAlignUsb3(unpackPort(packPort(0, 2, 3, 0xff01, true)))); /* 4-lane DP */
+        assert(!shouldFastAlignUsb3(unpackPort(packPort(0, 4, 0, 0xff00, false)))); /* USB4 */
+        assert(!shouldFastAlignUsb3(PanPortInfo{}));
+
+        uint8_t out[3] = {};
+        const uint8_t befNorm[3] = {0x21u, 0x85u, 0x00u};
+        const uint8_t befUsb4[3] = {0x21u, 0x00u, 0x04u};
+        const uint8_t befHpd[3]  = {0x23u, 0x87u, 0x00u};
+        /* Flip Pin D dock o=0 -> o=1 -> target 23.85.00 */
+        assert(fastAlignPs8830Target(unpackPort(packPort(1, 3, 4, 0xff01, false)), befNorm, out) &&
+               out[0] == 0x23u && out[1] == 0x85u && out[2] == 0x00u);
+        /* mux=1 in combo PHY mode preserves 0x85 (Pin D pre-transition); USB3-only PHY mode uses 0x00 */
+        assert(fastAlignPs8830Target(unpackPort(packPort(1, 1, 0, 0xff00, false)), befNorm, out, true) &&
+               out[0] == 0x23u && out[1] == 0x85u && out[2] == 0x00u);
+        assert(fastAlignPs8830Target(unpackPort(packPort(1, 1, 0, 0xff00, false)), befNorm, out, false) &&
+               out[0] == 0x23u && out[1] == 0x00u && out[2] == 0x00u);
+        /* Preserve 0x87 if HPD already armed */
+        assert(fastAlignPs8830Target(unpackPort(packPort(1, 3, 4, 0xff01, true)), befHpd, out) &&
+               out[0] == 0x23u && out[1] == 0x87u && out[2] == 0x00u);
+        /* Reject USB4 retimer state (reg[2] != 0) and Safe Mode (00.00.00, reserved for USB4 standby handback) */
+        const uint8_t befSafe[3] = {0x00u, 0x00u, 0x00u};
+        assert(!fastAlignPs8830Target(unpackPort(packPort(1, 3, 4, 0xff01, false)), befUsb4, out));
+        assert(!fastAlignPs8830Target(unpackPort(packPort(1, 3, 4, 0xff01, false)), befSafe, out));
+    }
+
     printf("test_typec_dp: ALL_PASSED\n");
     return 0;
 }
